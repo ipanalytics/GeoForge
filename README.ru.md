@@ -7,9 +7,7 @@ _English version: [README.md](README.md)_
 </p>
 
 <p align="center">
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/license-source--available-blue" alt="License">
-  </a>
+  <a href="https://github.com/the-shop/mitnc/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
   <a href="https://github.com/ipanalytics/GeoForge/actions">
     <img src="https://img.shields.io/github/actions/workflow/status/ipanalytics/GeoForge/build.yml?branch=main" alt="CI">
   </a>
@@ -394,13 +392,8 @@ data/download-changed.txt
 
 ## Лицензия
 
-См. [`LICENSE`](./LICENSE).
+MITNC-1.0 (MIT + No Claude) — полный текст в [`LICENSE`](./LICENSE). Сторонние данные и источники сохраняют свои условия.
 
-Дополнительные рекомендации по распространению:
-
-```text id="4ft7ps"
-THIRD_PARTY_DATA.md
-```
 
 ---
 
