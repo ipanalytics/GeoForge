@@ -3,6 +3,7 @@ package consensus
 import (
 	"math"
 	"sort"
+	"strings"
 
 	"geoip-builder/internal/refdata"
 	"geoip-builder/internal/strnorm"
@@ -55,7 +56,7 @@ const (
 
 // MatchScore is the result of comparing two candidates.
 type MatchScore struct {
-	GeoProximity int // 0..100 (or 50 if no coords on either side)
+	GeoProximity int // -1 if N/A (missing coords), else 0..100
 	NameMatch    int // 0..100
 	PostalMatch  int // -1 if N/A, else 0..100
 	StateMatch   int // -1 if N/A, else 0..100
@@ -98,60 +99,59 @@ const (
 //
 // Coordinate normalization happens later in main.go via the GeoNames index.
 func MergeCandidates(candidates []Candidate, country string) MergedRecord {
+	fallbackCountry := strings.ToUpper(strings.TrimSpace(country))
 	if len(candidates) == 0 {
-		return MergedRecord{Country: country}
+		return MergedRecord{Country: fallbackCountry}
 	}
 
-	// 1. Pre-validate
-	for i := range candidates {
-		candidates[i].Trust = preValidateTrust(&candidates[i], country)
-	}
-
-	// 2. Drop fully-untrusted candidates (no usable info at all).
-	// New slice — never reuse the input backing array during filtering.
+	// 1. Pre-validate on a local copy so caller's slice is never mutated.
 	valid := make([]Candidate, 0, len(candidates))
 	for _, c := range candidates {
+		c.Trust = preValidateTrust(&c, fallbackCountry)
 		if c.Trust > 0 {
 			valid = append(valid, c)
 		}
 	}
 	if len(valid) == 0 {
-		return MergedRecord{Country: country}
+		return MergedRecord{Country: fallbackCountry}
 	}
 
-	// 3. Find consensus cluster (largest mutually-agreeing subset)
-	cluster := findConsensusCluster(valid)
+	// 2. Find consensus cluster (largest mutually-agreeing same-country subset).
+	cluster := findConsensusCluster(valid, fallbackCountry)
 
-	// 4. Pick primary inside the cluster by priority
-	primary := selectPrimary(cluster, country)
+	// 3. Determine cluster's country (all non-empty countries in a clique match).
+	clusterCountry := clusterCountryCode(cluster, fallbackCountry)
 
-	// 5. Build the merged record starting from primary
+	// 4. Pick primary inside the cluster by per-country priority.
+	ordered := orderByPriority(cluster, clusterCountry)
+	primary := ordered[0]
+
+	// 5. Build the merged record starting from primary.
+	// Copy coordinates ONLY when primary.HasCoords is true so rejected
+	// centroids / out-of-bbox coordinates never leak into the output.
 	result := MergedRecord{
-		Country:   primary.Country,
-		State:     primary.State,
-		City:      primary.City,
-		Postal:    primary.Postal,
-		Latitude:  primary.Latitude,
-		Longitude: primary.Longitude,
-		Sources:   []string{primary.Source},
+		Country: primary.Country,
+		State:   primary.State,
+		City:    primary.City,
+		Postal:  primary.Postal,
+		Sources: []string{primary.Source},
 	}
-	if primary.Country == "" {
-		result.Country = country
+	if primary.HasCoords {
+		result.Latitude = primary.Latitude
+		result.Longitude = primary.Longitude
+	}
+	if result.Country == "" {
+		result.Country = clusterCountry
 	}
 
-	// Pre-compute primary-vs-each-other scores so we can decide what to merge
-	for _, c := range cluster {
-		if c.Source == primary.Source {
-			continue
-		}
+	// Enrich missing fields from remaining cluster members in priority order.
+	for _, c := range ordered[1:] {
 		s := computeMatchScore(primary, c)
 		result = enrichWith(result, c, s)
 	}
 
-	// 6. Allow candidates OUTSIDE the cluster to fill *empty* fields only,
-	// but cap their contribution by trust × 0.5 (low-confidence enrichment).
-	// This catches cases like "Sypex disagrees on the city, but is the only
-	// source with a postal code".
+	// 6. Allow same-country, non-contradicting candidates OUTSIDE the cluster
+	// to fill empty administrative fields only.
 	for _, c := range valid {
 		if inSlice(cluster, c) {
 			continue
@@ -165,62 +165,135 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 	return result
 }
 
-// findConsensusCluster: build a graph where edge (i,j) exists if candidates
-// i and j have AgreementGood or higher. Return the largest connected component.
-// Falls back to the highest-trust singleton if no edges exist.
-func findConsensusCluster(cands []Candidate) []Candidate {
+// ApplySnapBonus applies the +5 GeoNames coordinate-snapping confidence bonus
+// (capped at 100) after post-consensus snapping succeeds.
+func ApplySnapBonus(r *MergedRecord) {
+	if r == nil || !r.Snapped {
+		return
+	}
+	r.Confidence += 5
+	if r.Confidence > 100 {
+		r.Confidence = 100
+	}
+}
+
+func clusterCountryCode(cluster []Candidate, fallback string) string {
+	for _, c := range cluster {
+		if c.Country != "" {
+			return c.Country
+		}
+	}
+	return fallback
+}
+
+// findConsensusCluster builds a graph where edge (i,j) exists iff candidates
+// i and j have AgreementGood or higher (which already enforces country match).
+// It returns the largest mutually-agreeing clique, breaking ties by:
+//  1. higher total trust
+//  2. better best-source priority rank (e.g. geofeed > maxmind > ip2loc > dbip)
+//  3. higher field completeness (city + coords > partial)
+func findConsensusCluster(cands []Candidate, fallbackCountry string) []Candidate {
 	n := len(cands)
 	if n <= 1 {
 		return cands
 	}
 
-	adj := make([][]int, n)
+	adj := make([][]bool, n)
+	for i := range adj {
+		adj[i] = make([]bool, n)
+	}
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
 			s := computeMatchScore(cands[i], cands[j])
 			if s.Agreement >= AgreementGood {
-				adj[i] = append(adj[i], j)
-				adj[j] = append(adj[j], i)
+				adj[i][j] = true
+				adj[j][i] = true
 			}
 		}
 	}
 
-	visited := make([]bool, n)
-	var bestCluster []int
-	for i := 0; i < n; i++ {
-		if visited[i] {
-			continue
+	var bestClique []int
+	if n <= 16 {
+		// Exact maximum clique search — instantaneous for typical n <= 5 and
+		// prevents transitive chaining across disagreeing candidates.
+		cur := make([]int, 0, n)
+		var dfs func(start int)
+		dfs = func(start int) {
+			if len(cur) > 0 && isBetterCluster(cands, cur, bestClique, fallbackCountry) {
+				bestClique = append(bestClique[:0], cur...)
+			}
+			for v := start; v < n; v++ {
+				if len(cur)+(n-v) < len(bestClique) {
+					break
+				}
+				ok := true
+				for _, u := range cur {
+					if !adj[u][v] {
+						ok = false
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+				cur = append(cur, v)
+				dfs(v + 1)
+				cur = cur[:len(cur)-1]
+			}
 		}
-		// BFS
-		component := []int{}
-		queue := []int{i}
-		visited[i] = true
-		for len(queue) > 0 {
-			v := queue[0]
-			queue = queue[1:]
-			component = append(component, v)
-			for _, w := range adj[v] {
-				if !visited[w] {
-					visited[w] = true
-					queue = append(queue, w)
+		dfs(0)
+	} else {
+		// Fallback for unusually large candidate sets: BFS components.
+		visited := make([]bool, n)
+		for i := 0; i < n; i++ {
+			if visited[i] {
+				continue
+			}
+			component := []int{}
+			queue := []int{i}
+			visited[i] = true
+			for len(queue) > 0 {
+				v := queue[0]
+				queue = queue[1:]
+				component = append(component, v)
+				for w := 0; w < n; w++ {
+					if adj[v][w] && !visited[w] {
+						visited[w] = true
+						queue = append(queue, w)
+					}
 				}
 			}
-		}
-		if len(component) > len(bestCluster) {
-			bestCluster = component
-		} else if len(component) == len(bestCluster) {
-			// tie-break: cluster with higher total trust wins
-			if clusterTrust(cands, component) > clusterTrust(cands, bestCluster) {
-				bestCluster = component
+			if isBetterCluster(cands, component, bestClique, fallbackCountry) {
+				bestClique = component
 			}
 		}
 	}
 
-	out := make([]Candidate, 0, len(bestCluster))
-	for _, idx := range bestCluster {
+	out := make([]Candidate, 0, len(bestClique))
+	for _, idx := range bestClique {
 		out = append(out, cands[idx])
 	}
 	return out
+}
+
+func isBetterCluster(cands []Candidate, a, b []int, fallbackCountry string) bool {
+	if len(b) == 0 {
+		return len(a) > 0
+	}
+	if len(a) != len(b) {
+		return len(a) > len(b)
+	}
+	ta := clusterTrust(cands, a)
+	tb := clusterTrust(cands, b)
+	if ta != tb {
+		return ta > tb
+	}
+	ra := bestClusterRank(cands, a, fallbackCountry)
+	rb := bestClusterRank(cands, b, fallbackCountry)
+	if ra != rb {
+		return ra < rb
+	}
+	return clusterRichness(cands, a) > clusterRichness(cands, b)
 }
 
 func clusterTrust(cands []Candidate, indices []int) int {
@@ -231,14 +304,48 @@ func clusterTrust(cands []Candidate, indices []int) int {
 	return t
 }
 
-// selectPrimary picks the highest-priority candidate inside the cluster,
-// breaking ties by trust score.
-func selectPrimary(cluster []Candidate, country string) Candidate {
-	if len(cluster) == 1 {
-		return cluster[0]
+func bestClusterRank(cands []Candidate, indices []int, fallbackCountry string) int {
+	cc := fallbackCountry
+	for _, i := range indices {
+		if cands[i].Country != "" {
+			cc = cands[i].Country
+			break
+		}
 	}
+	best := 1000
+	for _, i := range indices {
+		if r := refdata.PriorityRank(cands[i].Source, cc); r < best {
+			best = r
+		}
+	}
+	return best
+}
+
+func clusterRichness(cands []Candidate, indices []int) int {
+	r := 0
+	for _, i := range indices {
+		c := cands[i]
+		if c.City != "" || c.CityRu != "" {
+			r += 2
+		}
+		if c.HasCoords {
+			r++
+		}
+		if c.Postal != "" {
+			r++
+		}
+	}
+	return r
+}
+
+// orderByPriority returns a copy of cluster sorted by per-country source
+// priority rank, breaking ties by trust score.
+func orderByPriority(cluster []Candidate, country string) []Candidate {
 	sorted := make([]Candidate, len(cluster))
 	copy(sorted, cluster)
+	if len(sorted) <= 1 {
+		return sorted
+	}
 	sort.SliceStable(sorted, func(i, j int) bool {
 		ri := refdata.PriorityRank(sorted[i].Source, country)
 		rj := refdata.PriorityRank(sorted[j].Source, country)
@@ -247,16 +354,24 @@ func selectPrimary(cluster []Candidate, country string) Candidate {
 		}
 		return sorted[i].Trust > sorted[j].Trust
 	})
-	return sorted[0]
+	return sorted
 }
 
 // computeMatchScore is the heart of the multi-factor system. Two candidates
 // are compared on every available dimension; missing dimensions are skipped
 // rather than treated as zero; incomplete dimensions are not penalized.
+// Candidates claiming different countries never agree.
 func computeMatchScore(a, b Candidate) MatchScore {
-	s := MatchScore{PostalMatch: -1, StateMatch: -1}
+	s := MatchScore{GeoProximity: -1, PostalMatch: -1, StateMatch: -1}
 
-	// --- Geo proximity (graded, not binary) ---
+	// Hard country isolation: two candidates from different countries must
+	// never form a consensus cluster or cross-pollinate city/postal/coords.
+	if a.Country != "" && b.Country != "" && !strings.EqualFold(a.Country, b.Country) {
+		s.Agreement = AgreementConflict
+		return s
+	}
+
+	// --- Geo proximity (graded, skipped when either side lacks coords) ---
 	if a.HasCoords && b.HasCoords {
 		d := haversineKm(a.Latitude, a.Longitude, b.Latitude, b.Longitude)
 		switch {
@@ -273,9 +388,6 @@ func computeMatchScore(a, b Candidate) MatchScore {
 		default:
 			s.GeoProximity = 0
 		}
-	} else {
-		// Missing coordinates are neutral for this dimension.
-		s.GeoProximity = 50
 	}
 
 	// --- Name match ---
@@ -303,8 +415,10 @@ func computeMatchScore(a, b Candidate) MatchScore {
 
 	// --- Weighted average over applicable dimensions ---
 	var sum, weight float64
-	sum += float64(s.GeoProximity) * ScoreWeights.Geo
-	weight += ScoreWeights.Geo
+	if s.GeoProximity >= 0 {
+		sum += float64(s.GeoProximity) * ScoreWeights.Geo
+		weight += ScoreWeights.Geo
+	}
 	if s.NameMatch >= 0 && (a.City != "" || a.CityRu != "") && (b.City != "" || b.CityRu != "") {
 		sum += float64(s.NameMatch) * ScoreWeights.Name
 		weight += ScoreWeights.Name
@@ -317,9 +431,11 @@ func computeMatchScore(a, b Candidate) MatchScore {
 		sum += float64(s.StateMatch) * ScoreWeights.State
 		weight += ScoreWeights.State
 	}
-	if weight > 0 {
-		s.Total = int(math.Round(sum / weight))
+	if weight == 0 {
+		s.Agreement = AgreementConflict
+		return s
 	}
+	s.Total = int(math.Round(sum / weight))
 
 	switch {
 	case s.Total >= 80:
@@ -339,6 +455,10 @@ func computeMatchScore(a, b Candidate) MatchScore {
 // enrichWith merges secondary candidate `c` into `result` according to the
 // agreement level. Stricter agreement permits more fields to be contributed.
 func enrichWith(result MergedRecord, c Candidate, s MatchScore) MergedRecord {
+	if result.Country != "" && c.Country != "" && !strings.EqualFold(result.Country, c.Country) {
+		return result
+	}
+
 	contributed := false
 
 	switch s.Agreement {
@@ -348,7 +468,11 @@ func enrichWith(result MergedRecord, c Candidate, s MatchScore) MergedRecord {
 			result.City = c.City
 			contributed = true
 		}
-		if result.State == "" && c.State != "" {
+		if (result.State == "" || strnorm.IsISO3166Subdivision(result.State)) &&
+			c.State != "" && !strnorm.IsISO3166Subdivision(c.State) {
+			result.State = c.State
+			contributed = true
+		} else if result.State == "" && c.State != "" {
 			result.State = c.State
 			contributed = true
 		}
@@ -383,17 +507,38 @@ func enrichWith(result MergedRecord, c Candidate, s MatchScore) MergedRecord {
 	return result
 }
 
-// lowConfidenceFill is for sources OUTSIDE the consensus cluster — they get
-// to fill only truly empty fields. Fields agreed by the cluster are preserved.
+// lowConfidenceFill is for sources OUTSIDE the consensus cluster — they may
+// fill empty administrative fields ONLY when they agree on the country and do
+// not contradict the merged city, state, or coordinates.
 func lowConfidenceFill(result MergedRecord, c Candidate) MergedRecord {
-	contributed := false
-	// Postal: only if missing and trust is reasonable
-	if result.Postal == "" && c.Postal != "" && c.Trust >= 50 {
-		result.Postal = c.Postal
-		contributed = true
+	if c.Trust < 50 {
+		return result
 	}
-	// State: same idea
-	if result.State == "" && c.State != "" && c.Trust >= 50 {
+	if result.Country != "" && c.Country != "" && !strings.EqualFold(result.Country, c.Country) {
+		return result
+	}
+	// Never mix fields from a candidate that explicitly claims a different city.
+	if result.City != "" && (c.City != "" || c.CityRu != "") {
+		if compareCityNames(result.City, c.City, "", c.CityRu) < 75 {
+			return result
+		}
+	}
+	dist := -1.0
+	if result.HasCoords() && c.HasCoords {
+		dist = haversineKm(result.Latitude, result.Longitude, c.Latitude, c.Longitude)
+	}
+
+	contributed := false
+	// Postal: only if missing, not contradicted by coords, and either result
+	// has no city yet or candidate explicitly corroborates the city.
+	if result.Postal == "" && c.Postal != "" && (dist < 0 || dist <= 75.0) {
+		if result.City == "" || c.City != "" || c.CityRu != "" {
+			result.Postal = c.Postal
+			contributed = true
+		}
+	}
+	// State: only if missing and not contradicted by distant coordinates.
+	if result.State == "" && c.State != "" && (dist < 0 || dist <= 150.0) {
 		result.State = c.State
 		contributed = true
 	}
@@ -457,7 +602,11 @@ func haversineKm(lat1, lon1, lat2, lon2 float64) float64 {
 	dLon := rad(lon2 - lon1)
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
 		math.Cos(rad(lat1))*math.Cos(rad(lat2))*math.Sin(dLon/2)*math.Sin(dLon/2)
-	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+	rem := 1 - a
+	if rem < 0 {
+		rem = 0
+	}
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(rem))
 	return R * c
 }
 

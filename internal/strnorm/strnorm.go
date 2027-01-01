@@ -45,33 +45,49 @@ func NormalizeName(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// stripDiacritics: München → Munchen, Łódź → Łódź (only handles common Latin marks).
+// stripDiacritics: München → Munchen, Łódź → lodz, Kraków → krakow.
+// Assumes input has already been lower-cased by NormalizeName.
 func stripDiacritics(s string) string {
 	var b strings.Builder
+	b.Grow(len(s))
 	for _, r := range s {
 		switch r {
-		case 'ä':
+		case 'ä', 'á', 'à', 'â', 'ã', 'å', 'ă', 'ą':
 			b.WriteRune('a')
-		case 'ö':
+		case 'æ':
+			b.WriteString("ae")
+		case 'ç', 'ć', 'č':
+			b.WriteRune('c')
+		case 'đ', 'ď':
+			b.WriteRune('d')
+		case 'é', 'è', 'ê', 'ë', 'ě', 'ę':
+			b.WriteRune('e')
+		case 'ğ':
+			b.WriteRune('g')
+		case 'í', 'ì', 'î', 'ï', 'ı':
+			b.WriteRune('i')
+		case 'ł':
+			b.WriteRune('l')
+		case 'ñ', 'ń', 'ň':
+			b.WriteRune('n')
+		case 'ö', 'ó', 'ò', 'ô', 'õ', 'ø', 'ő':
 			b.WriteRune('o')
-		case 'ü':
-			b.WriteRune('u')
+		case 'œ':
+			b.WriteString("oe")
+		case 'ř':
+			b.WriteRune('r')
 		case 'ß':
 			b.WriteString("ss")
-		case 'á', 'à', 'â', 'ã':
-			b.WriteRune('a')
-		case 'é', 'è', 'ê', 'ë':
-			b.WriteRune('e')
-		case 'í', 'ì', 'î', 'ï':
-			b.WriteRune('i')
-		case 'ó', 'ò', 'ô', 'õ':
-			b.WriteRune('o')
-		case 'ú', 'ù', 'û':
+		case 'š', 'ś', 'ş', 'ș':
+			b.WriteRune('s')
+		case 'ţ', 'ț', 'ť':
+			b.WriteRune('t')
+		case 'ü', 'ú', 'ù', 'û', 'ů', 'ű':
 			b.WriteRune('u')
-		case 'ñ':
-			b.WriteRune('n')
-		case 'ç':
-			b.WriteRune('c')
+		case 'ý', 'ÿ':
+			b.WriteRune('y')
+		case 'ž', 'ź', 'ż':
+			b.WriteRune('z')
 		default:
 			b.WriteRune(r)
 		}
@@ -232,6 +248,43 @@ var CyrToKnownLatin = map[string]string{
 	"душанбе":   "dushanbe",
 	"ашхабад":   "ashgabat",
 	"нур султан": "nur sultan",
+}
+
+// LatinToKnownCyr is the precomputed reverse index of CyrToKnownLatin so
+// Latin -> Cyrillic city lookups are O(1) instead of scanning the full map.
+var LatinToKnownCyr = buildLatinToKnownCyr()
+
+func buildLatinToKnownCyr() map[string][]string {
+	m := make(map[string][]string, len(CyrToKnownLatin))
+	for cyr, lat := range CyrToKnownLatin {
+		m[lat] = append(m[lat], cyr)
+	}
+	return m
+}
+
+// IsISO3166Subdivision reports whether s looks like an RFC 8805 / ISO 3166-2
+// subdivision code such as "DE-HE", "US-CA", "RU-MOW", or "GB-ENG".
+func IsISO3166Subdivision(s string) bool {
+	t := strings.TrimSpace(s)
+	if len(t) < 4 || len(t) > 6 || t[2] != '-' {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		if t[i] < 'A' || t[i] > 'Z' {
+			return false
+		}
+	}
+	sub := t[3:]
+	if len(sub) < 1 || len(sub) > 3 {
+		return false
+	}
+	for i := 0; i < len(sub); i++ {
+		c := sub[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 // TransliterateRuToEn does a best-effort GOST-like transliteration. Used as

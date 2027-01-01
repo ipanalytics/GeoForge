@@ -160,7 +160,21 @@ func min3(a, b, c int) int {
 
 // compareStates is a lighter-weight comparison for state/region names.
 // States vary even more in spelling than cities, so we're more lenient.
+// When one side is an RFC 8805 ISO 3166-2 code (e.g. "DE-HE") and the other is
+// a human-readable name (e.g. "Hesse"), they are treated as incomparable (-1)
+// rather than conflicting so valid geofeeds still cluster with GeoIP sources.
 func compareStates(a, b string) int {
+	aISO := strnorm.IsISO3166Subdivision(a)
+	bISO := strnorm.IsISO3166Subdivision(b)
+	if aISO != bISO {
+		return -1
+	}
+	if aISO && bISO {
+		if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
+			return 100
+		}
+		return 0
+	}
 	na := strnorm.NormalizeName(a)
 	nb := strnorm.NormalizeName(b)
 	if na == "" || nb == "" {

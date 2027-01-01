@@ -208,7 +208,7 @@ var mojibakeReplacements = []struct {
 	{"â€“", "-"},
 	{"â€”", "-"},
 	{"Ã¡", "á"},
-	{"Ã ", "à"},
+	{"\xc3\x83\xc2\xa0", "à"},
 	{"Ã¢", "â"},
 	{"Ã£", "ã"},
 	{"Ã¤", "ä"},
@@ -263,15 +263,25 @@ var mojibakeReplacements = []struct {
 	{"Ãœ", "Ü"},
 }
 
+var mojibakeReplacer = buildMojibakeReplacer()
+
+func buildMojibakeReplacer() *strings.Replacer {
+	pairs := make([]string, 0, len(mojibakeReplacements)*2)
+	for _, repl := range mojibakeReplacements {
+		pairs = append(pairs, repl.bad, repl.good)
+	}
+	return strings.NewReplacer(pairs...)
+}
+
 func RepairMojibake(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := s
-	for _, repl := range mojibakeReplacements {
-		out = strings.ReplaceAll(out, repl.bad, repl.good)
+	// Fast path: 99.9% of city/state names contain no UTF-8-as-Latin1 markers.
+	if !strings.ContainsAny(s, "\u00c3\u00e2") {
+		return s
 	}
-	return out
+	return mojibakeReplacer.Replace(s)
 }
 
 func HasTextArtifact(s string) bool {

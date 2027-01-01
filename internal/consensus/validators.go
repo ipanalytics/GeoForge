@@ -3,7 +3,36 @@ package consensus
 import (
 	"math"
 	"strings"
+	"sync"
+
+	"geoip-builder/internal/strnorm"
 )
+
+// GeoValidator is an optional external geographic validator (backed by GeoNames
+// in the builder) injected via SetGeoValidator to avoid circular package imports.
+type GeoValidator interface {
+	InCountryBBox(country string, lat, lon float64) (inBox bool, known bool)
+	IsForeignCityMismatch(country, city string, lat, lon float64, hasCoords bool) bool
+}
+
+var (
+	geoValidatorMu sync.RWMutex
+	geoValidator   GeoValidator
+)
+
+// SetGeoValidator registers an optional geographic validator for pre-validation.
+func SetGeoValidator(v GeoValidator) {
+	geoValidatorMu.Lock()
+	geoValidator = v
+	geoValidatorMu.Unlock()
+}
+
+func getGeoValidator() GeoValidator {
+	geoValidatorMu.RLock()
+	v := geoValidator
+	geoValidatorMu.RUnlock()
+	return v
+}
 
 // Pre-validation lowers (or zeros) the trust score of candidates with obviously
 // suspicious data before it enters the consensus engine. The point is
@@ -65,11 +94,35 @@ var countryFallbackCoords = map[string][][2]float64{
 
 const fallbackTolerance = 0.05 // ~5km
 
+// normalizeCountryCode canonicalises ISO 3166-1 alpha-2 codes and treats
+// sentinel values ("-", "ZZ", "XX") as empty.
+func normalizeCountryCode(s string) string {
+	t := strings.ToUpper(strings.TrimSpace(s))
+	if len(t) != 2 || t == "ZZ" || t == "XX" {
+		return ""
+	}
+	if t[0] < 'A' || t[0] > 'Z' || t[1] < 'A' || t[1] > 'Z' {
+		return ""
+	}
+	return t
+}
+
 // preValidateTrust returns a 0..100 trust score for a candidate.
 // 0   → fully discarded
 // 100 → no red flags
+//
+// Candidates are validated INTERNALLY against their own Country (not blindly
+// penalized for disagreeing with the DB-IP seed country, which is only one
+// source). Contradictory coordinates or cities that provably belong to another
+// country are stripped before consensus so they cannot pollute merged records.
 func preValidateTrust(c *Candidate, expectedCountry string) int {
 	trust := 100
+
+	c.Country = normalizeCountryCode(c.Country)
+	checkCountry := c.Country
+	if checkCountry == "" {
+		checkCountry = normalizeCountryCode(expectedCountry)
+	}
 
 	// Empty / placeholder strings are stripped before scoring.
 	c.City = scrubString(c.City)
@@ -77,10 +130,10 @@ func preValidateTrust(c *Candidate, expectedCountry string) int {
 	c.State = scrubString(c.State)
 	c.Postal = scrubPostal(c.Postal)
 
-	// Country mismatch is severe — IP belongs to one country, source claims another
-	if c.Country != "" && expectedCountry != "" && c.Country != expectedCountry {
-		trust -= 40
-	}
+	// Remember original coords so foreign-city homonym detection can inspect
+	// them even if bbox validation clears bogus coordinates below.
+	origHasCoords := c.HasCoords
+	origLat, origLon := c.Latitude, c.Longitude
 
 	// Coordinate sanity
 	if c.HasCoords {
@@ -92,25 +145,43 @@ func preValidateTrust(c *Candidate, expectedCountry string) int {
 			trust -= 25
 		}
 		// Out of valid range (corrupted data)
-		if c.Latitude < -90 || c.Latitude > 90 || c.Longitude < -180 || c.Longitude > 180 {
+		if c.HasCoords && (c.Latitude < -90 || c.Latitude > 90 || c.Longitude < -180 || c.Longitude > 180) {
 			c.HasCoords = false
 			c.Latitude = 0
 			c.Longitude = 0
 			trust -= 30
 		}
-		// Country bounding box check
-		if c.HasCoords && expectedCountry != "" {
-			if !inCountryBBox(expectedCountry, c.Latitude, c.Longitude) {
-				// Coords claim to be in this country but aren't — likely a lie
-				trust -= 20
+		// Country bounding box check against candidate's own country
+		if c.HasCoords && checkCountry != "" {
+			if !InCountryBBox(checkCountry, c.Latitude, c.Longitude) {
+				// Coords claim to be in checkCountry but lie outside its
+				// geographic extent — drop the contradictory coordinates.
+				c.HasCoords = false
+				c.Latitude = 0
+				c.Longitude = 0
+				trust -= 35
 			}
 		}
 		// Country-fallback centroid → coords are untrusted, but record itself
-		// might still have a useful city name
-		if c.HasCoords && isCountryFallback(expectedCountry, c.Latitude, c.Longitude) {
-			// Mark coordinates as unusable without dropping the full candidate.
+		// might still have a useful city name. Always zero lat/lon so rejected
+		// centroid coordinates never leak into MergedRecord.
+		if c.HasCoords && isCountryFallback(checkCountry, c.City, c.CityRu, c.Latitude, c.Longitude) {
 			c.HasCoords = false
+			c.Latitude = 0
+			c.Longitude = 0
 			trust -= 15
+		}
+	}
+
+	// City-vs-country consistency check (catches source-internal mismatches
+	// like country="DE", city="London" before they can enter consensus).
+	if checkCountry != "" && c.City != "" {
+		if gv := getGeoValidator(); gv != nil && gv.IsForeignCityMismatch(checkCountry, c.City, origLat, origLon, origHasCoords) {
+			c.City = ""
+			c.CityRu = ""
+			c.State = ""
+			c.Postal = ""
+			trust -= 40
 		}
 	}
 
@@ -125,7 +196,23 @@ func preValidateTrust(c *Candidate, expectedCountry string) int {
 	return trust
 }
 
-func inCountryBBox(country string, lat, lon float64) bool {
+// InCountryBBox checks whether (lat, lon) lies inside the country's bounding
+// box, preferring the global GeoNames-derived boxes when loaded and falling
+// back to the built-in static table.
+func InCountryBBox(country string, lat, lon float64) bool {
+	country = normalizeCountryCode(country)
+	if country == "" {
+		return true
+	}
+	if gv := getGeoValidator(); gv != nil {
+		if inBox, known := gv.InCountryBBox(country, lat, lon); known {
+			return inBox
+		}
+	}
+	return inStaticCountryBBox(country, lat, lon)
+}
+
+func inStaticCountryBBox(country string, lat, lon float64) bool {
 	bb, ok := countryBBoxes[country]
 	if !ok {
 		return true // no data; no penalty
@@ -140,11 +227,32 @@ func inCountryBBox(country string, lat, lon float64) bool {
 	return lon >= bb.minLon && lon <= bb.maxLon
 }
 
-func isCountryFallback(country string, lat, lon float64) bool {
+func isCountryFallback(country, city, cityRu string, lat, lon float64) bool {
+	// Moscow's real coordinates (55.7558, 37.6173) are also used as a country
+	// fallback for RU when no city is known; do not reject them when the
+	// candidate genuinely represents Moscow.
+	if country == "RU" && isMoscowCity(city, cityRu) {
+		for _, fc := range countryFallbackCoords["RU"] {
+			if fc[0] > 58.0 && math.Abs(lat-fc[0]) < fallbackTolerance && math.Abs(lon-fc[1]) < fallbackTolerance {
+				return true
+			}
+		}
+		return false
+	}
 	for _, fc := range countryFallbackCoords[country] {
 		if math.Abs(lat-fc[0]) < fallbackTolerance && math.Abs(lon-fc[1]) < fallbackTolerance {
 			return true
 		}
+	}
+	return false
+}
+
+func isMoscowCity(city, cityRu string) bool {
+	if city != "" && strnorm.NormalizeName(city) == "moscow" {
+		return true
+	}
+	if cityRu != "" && strnorm.NormalizeName(cityRu) == "москва" {
+		return true
 	}
 	return false
 }

@@ -12,10 +12,22 @@ import (
 	"strconv"
 	"strings"
 
+	"geoip-builder/internal/consensus"
+	"geoip-builder/internal/geozip"
 	"geoip-builder/internal/output"
 
 	"github.com/oschwald/maxminddb-golang"
 )
+
+type geozipValidator struct{}
+
+func (geozipValidator) InCountryBBox(country string, lat, lon float64) (bool, bool) {
+	return geozip.InCountryBBox(country, lat, lon)
+}
+
+func (geozipValidator) IsForeignCityMismatch(country, city string, lat, lon float64, hasCoords bool) bool {
+	return geozip.IsForeignCityMismatch(country, city, lat, lon, hasCoords)
+}
 
 type row struct {
 	StartIP      string
@@ -36,16 +48,19 @@ type row struct {
 }
 
 type stats struct {
-	Rows          int
-	Country       int
-	City          int
-	Postal        int
-	Geoname       int
-	RegistryDiff  int
-	LowConfidence int
-	BadArtifacts  int
-	ConfidenceSum int
-	ByCountry     map[string]int
+	Rows                int
+	Country             int
+	City                int
+	Postal              int
+	Geoname             int
+	RegistryDiff        int
+	LowConfidence       int
+	BadArtifacts        int
+	CoordsOutOfCountry  int
+	CityCountryMismatch int
+	MismatchSamples     []string
+	ConfidenceSum       int
+	ByCountry           map[string]int
 }
 
 type comparison struct {
@@ -66,9 +81,16 @@ func main() {
 	currentPath := flag.String("current", "release/geo.csv", "current release CSV")
 	previousPath := flag.String("previous", "release/geo.previous.csv", "previous release CSV")
 	mmdbPath := flag.String("mmdb", "release/geo.mmdb", "current release MMDB")
+	citiesPath := flag.String("cities", "data/cities1000.txt", "optional GeoNames cities1000.txt for country/city validation")
 	reportPath := flag.String("report", "release/geo-quality-report.txt", "report path")
 	strict := flag.Bool("strict", false, "exit non-zero on quality regressions")
 	flag.Parse()
+
+	if fileExists(*citiesPath) {
+		if err := geozip.LoadGazetteerFile(*citiesPath); err == nil {
+			consensus.SetGeoValidator(geozipValidator{})
+		}
+	}
 
 	current, err := loadCSV(*currentPath)
 	if err != nil {
@@ -189,6 +211,25 @@ func summarize(rows map[string]row) stats {
 		if hasBadArtifact(r.City) || hasBadArtifact(r.State) {
 			s.BadArtifacts++
 		}
+		lat, errLat := strconv.ParseFloat(r.Lat, 64)
+		lon, errLon := strconv.ParseFloat(r.Lon, 64)
+		hasCoords := errLat == nil && errLon == nil && (lat != 0 || lon != 0)
+		if hasCoords && r.Country != "" && !consensus.InCountryBBox(r.Country, lat, lon) {
+			s.CoordsOutOfCountry++
+			if len(s.MismatchSamples) < 10 {
+				s.MismatchSamples = append(s.MismatchSamples,
+					fmt.Sprintf("%s: country=%s city=%q coords=(%s,%s) [coords outside country]",
+						r.Matched, r.Country, r.City, r.Lat, r.Lon))
+			}
+		}
+		if r.Country != "" && r.City != "" && geozip.IsForeignCityMismatch(r.Country, r.City, lat, lon, hasCoords) {
+			s.CityCountryMismatch++
+			if len(s.MismatchSamples) < 10 {
+				s.MismatchSamples = append(s.MismatchSamples,
+					fmt.Sprintf("%s: country=%s city=%q coords=(%s,%s) [foreign city mismatch]",
+						r.Matched, r.Country, r.City, r.Lat, r.Lon))
+			}
+		}
 		s.ConfidenceSum += r.Confidence
 	}
 	return s
@@ -290,7 +331,16 @@ func renderReport(curPath, prevPath, mmdbPath string, cur, prev stats, cmp compa
 	fmt.Fprintf(&b, "- registry != geo country: %d (%.2f%%)\n", cur.RegistryDiff, pct(cur.RegistryDiff, cur.Rows))
 	fmt.Fprintf(&b, "- low confidence <70: %d (%.2f%%)\n", cur.LowConfidence, pct(cur.LowConfidence, cur.Rows))
 	fmt.Fprintf(&b, "- suspicious text artifacts: %d\n", cur.BadArtifacts)
+	fmt.Fprintf(&b, "- coords outside country bbox: %d\n", cur.CoordsOutOfCountry)
+	fmt.Fprintf(&b, "- city/country mismatches: %d\n", cur.CityCountryMismatch)
 	fmt.Fprintf(&b, "- average confidence: %.2f\n\n", avgConfidence(cur))
+	if len(cur.MismatchSamples) > 0 {
+		fmt.Fprintf(&b, "Consistency samples (up to 10)\n")
+		for _, sample := range cur.MismatchSamples {
+			fmt.Fprintf(&b, "- %s\n", sample)
+		}
+		fmt.Fprintf(&b, "\n")
+	}
 
 	if prev.Rows == 0 {
 		fmt.Fprintf(&b, "Comparison\n")
@@ -325,11 +375,11 @@ func renderReport(curPath, prevPath, mmdbPath string, cur, prev stats, cmp compa
 }
 
 func hasRegression(cur, prev stats, cmp comparison) bool {
-	if prev.Rows == 0 {
-		return cur.BadArtifacts > 0
-	}
-	if cur.BadArtifacts > 0 {
+	if cur.BadArtifacts > 0 || cur.CityCountryMismatch > 0 || cur.CoordsOutOfCountry > 0 {
 		return true
+	}
+	if prev.Rows == 0 {
+		return false
 	}
 	if cur.Rows < int(float64(prev.Rows)*0.95) {
 		return true

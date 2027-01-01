@@ -22,7 +22,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ip2location/ip2location-go/v9"
@@ -90,11 +89,17 @@ type maxmindRecord struct {
 	} `maxminddb:"continent"`
 }
 
-var (
-	tzFinder      tzf.F
-	locationCache = make(map[string]*time.Location)
-	locationMu    sync.RWMutex
-)
+var tzFinder tzf.F
+
+type geozipValidator struct{}
+
+func (geozipValidator) InCountryBBox(country string, lat, lon float64) (bool, bool) {
+	return geozip.InCountryBBox(country, lat, lon)
+}
+
+func (geozipValidator) IsForeignCityMismatch(country, city string, lat, lon float64, hasCoords bool) bool {
+	return geozip.IsForeignCityMismatch(country, city, lat, lon, hasCoords)
+}
 
 func init() {
 	var err error
@@ -119,7 +124,7 @@ func p(icon, color, msg string) {
 
 // stats — global counters surfaced at the end of the run.
 var stats struct {
-	highConf, modConf, lowConf, snapped, zipFromGN, cityFromZip int
+	highConf, modConf, lowConf, snapped, zipFromGN, cityFromZip, cityCountryFixed int
 }
 
 func main() {
@@ -139,6 +144,9 @@ func main() {
 	if err := geozip.LoadGeoNamesGazetteer(); err != nil {
 		p("!", CY, fmt.Sprintf("GeoNames gazetteer: %v", err))
 		p("i", CGY, "city_geoname_id will be unavailable")
+	}
+	if geozip.IsGazetteerLoaded() || geozip.IsZipIndexLoaded() {
+		consensus.SetGeoValidator(geozipValidator{})
 	}
 
 	// --- Load all source databases -----------------------------------------
@@ -219,22 +227,33 @@ func main() {
 
 	fmt.Println()
 	if OutputMMDB {
-		tree, _ = mmdbwriter.New(mmdbwriter.Options{
+		var err error
+		tree, err = mmdbwriter.New(mmdbwriter.Options{
 			DatabaseType: "GeoForge-World",
 			RecordSize:   32,
 		})
+		if err != nil {
+			log.Fatalf("init MMDB tree: %v", err)
+		}
 		p(">>", CC, "Output: MMDB")
 	}
-	csvOutFile, _ = os.Create(filepath.Join(ReleaseDir, OutputFile+".csv"))
+	csvOutFile, err = os.Create(filepath.Join(ReleaseDir, OutputFile+".csv"))
+	if err != nil {
+		log.Fatalf("create CSV: %v", err)
+	}
 	defer csvOutFile.Close()
 	csvOut = csv.NewWriter(csvOutFile)
-	csvOut.Write([]string{"start_ip", "end_ip", "matched_prefix", "continent_code", "continent_name",
+	if err := csvOut.Write([]string{"start_ip", "end_ip", "matched_prefix", "continent_code", "continent_name",
 		"country_code", "country_name", "registry_country_code", "subdivision_name",
 		"city_geoname_id", "city_name", "postal_code", "latitude", "longitude",
-		"time_zone", "accuracy_radius_km", "confidence", "source_updated_at"})
+		"time_zone", "accuracy_radius_km", "confidence", "source_updated_at"}); err != nil {
+		log.Fatalf("write CSV header: %v", err)
+	}
 	if !OutputMMDB {
 		p(">>", CC, "Output: CSV")
 	}
+
+	buildTimestamp := time.Now().UTC().Format(time.RFC3339)
 
 	fmt.Printf("\n%s%s>> Processing networks...%s\n\n", BD, CB, CR)
 
@@ -246,6 +265,9 @@ func main() {
 		if err != nil {
 			break
 		}
+		if len(record) < 8 {
+			continue
+		}
 		if strings.Contains(record[0], ":") {
 			continue
 		}
@@ -256,14 +278,14 @@ func main() {
 			continue
 		}
 
+		country := strings.ToUpper(strings.TrimSpace(record[3]))
+
 		// Build the DB-IP candidate (always available, this is our seed)
 		dbipCand := consensus.Candidate{
 			Source:  "dbip",
-			Country: record[3],
+			Country: country,
+			State:   record[4],
 			City:    record[5],
-		}
-		if len(record) > 4 {
-			dbipCand.State = record[4]
 		}
 		dbipLat := toFloat(record[6])
 		dbipLon := toFloat(record[7])
@@ -272,21 +294,23 @@ func main() {
 			dbipCand.Longitude = dbipLon
 			dbipCand.HasCoords = true
 		}
-		country := record[3]
 
 		ipRange := netipx.IPRangeFrom(startIP, endIP)
 		for _, prefix := range ipRange.Prefixes() {
 
 			// CIS countries with Sypex available -> split to /24 for granularity.
-			// Other countries process the prefix as a single block.
+			// Other countries split only along more-specific geofeed boundaries
+			// so narrow operator geofeeds do not overwrite larger DB-IP blocks.
 			if refdata.CISCountries[country] && useSypex {
 				for _, sub := range splitTo24(prefix) {
-					processBlock(sub, country, dbipCand, mmDB, ip2locDB, sx, useSypex, rirIdx, geofeedIdx, tree, csvOut)
+					processBlock(sub, country, dbipCand, mmDB, ip2locDB, sx, useSypex, rirIdx, geofeedIdx, tree, csvOut, buildTimestamp)
 					recordsSaved++
 				}
 			} else {
-				processBlock(prefix, country, dbipCand, mmDB, ip2locDB, sx, useSypex, rirIdx, geofeedIdx, tree, csvOut)
-				recordsSaved++
+				for _, sub := range geofeedIdx.SplitPrefix(prefix) {
+					processBlock(sub, country, dbipCand, mmDB, ip2locDB, sx, useSypex, rirIdx, geofeedIdx, tree, csvOut, buildTimestamp)
+					recordsSaved++
+				}
 			}
 		}
 
@@ -359,6 +383,7 @@ func main() {
 	fmt.Printf("%s%s|     Coords snapped:      %-34d  |%s\n", BD, CG, stats.snapped, CR)
 	fmt.Printf("%s%s|     ZIPs from GeoNames:  %-34d  |%s\n", BD, CG, stats.zipFromGN, CR)
 	fmt.Printf("%s%s|     City from ZIP:       %-34d  |%s\n", BD, CG, stats.cityFromZip, CR)
+	fmt.Printf("%s%s|     City/Country fixed:  %-34d  |%s\n", BD, CG, stats.cityCountryFixed, CR)
 	fmt.Printf("%s%s|     Time:                %-34v  |%s\n", BD, CG, elapsed, CR)
 	fmt.Printf("%s%s+--------------------------------------------------------------+%s\n\n", BD, CG, CR)
 }
@@ -369,10 +394,18 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 	mmDB *maxminddb.Reader, ip2locDB *ip2location.DB,
 	sx sypexgeo.SxGEO, useSypex bool,
 	rirIdx *rirstats.Index, geofeedIdx *geofeed.Index,
-	tree *mmdbwriter.Tree, csvOut *csv.Writer) {
+	tree *mmdbwriter.Tree, csvOut *csv.Writer, buildTimestamp string) {
 
 	ipStr := prefix.Addr().String()
-	candidates := []consensus.Candidate{dbipCand}
+	var netIP net.IP
+	if prefix.Addr().Is4() {
+		ip4 := prefix.Addr().As4()
+		netIP = net.IP(ip4[:])
+	} else {
+		netIP = net.ParseIP(ipStr)
+	}
+	candidates := make([]consensus.Candidate, 1, 5)
+	candidates[0] = dbipCand
 
 	if geofeedIdx != nil {
 		if gf := geofeedIdx.Lookup(prefix); gf != nil {
@@ -387,13 +420,14 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 		}
 	}
 
-	// MaxMind
-	if mmDB != nil {
+	// MaxMind — preserve MaxMind's own country code without stamping DB-IP's
+	// country onto records that lack one.
+	if mmDB != nil && netIP != nil {
 		var rec maxmindRecord
-		if err := mmDB.Lookup(net.ParseIP(ipStr), &rec); err == nil {
+		if err := mmDB.Lookup(netIP, &rec); err == nil {
 			c := consensus.Candidate{
 				Source:  "maxmind",
-				Country: rec.Country.IsoCode,
+				Country: strings.ToUpper(strings.TrimSpace(rec.Country.IsoCode)),
 				City:    rec.City.Names["en"],
 				Postal:  rec.Postal.Code,
 			}
@@ -405,43 +439,45 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 				c.Longitude = rec.Location.Longitude
 				c.HasCoords = true
 			}
-			if c.Country == "" {
-				c.Country = country
+			if c.Country != "" || c.City != "" || c.Postal != "" || c.HasCoords {
+				candidates = append(candidates, c)
 			}
-			candidates = append(candidates, c)
 		}
 	}
 
-	// IP2Location
+	// IP2Location — preserve IP2Location's own country code without stamping
+	// DB-IP's country onto missing ("-") records.
 	if ip2locDB != nil {
 		if res, err := ip2locDB.Get_all(ipStr); err == nil {
+			cc := strings.ToUpper(strings.TrimSpace(res.Country_short))
+			if cc == "-" {
+				cc = ""
+			}
 			c := consensus.Candidate{
 				Source:  "ip2loc",
-				Country: strings.ToUpper(strings.TrimSpace(res.Country_short)),
+				Country: cc,
 				City:    res.City,
 				State:   res.Region,
 				Postal:  res.Zipcode,
-			}
-			if c.Country == "" || c.Country == "-" {
-				c.Country = country
 			}
 			if res.Latitude != 0 || res.Longitude != 0 {
 				c.Latitude = float64(res.Latitude)
 				c.Longitude = float64(res.Longitude)
 				c.HasCoords = true
 			}
-			candidates = append(candidates, c)
+			if c.Country != "" || c.City != "" || c.Postal != "" || c.HasCoords {
+				candidates = append(candidates, c)
+			}
 		}
 	}
 
-	// Sypex (CIS only)
-	if useSypex && refdata.CISCountries[country] {
+	// Sypex (CIS if seed or any other source indicates a CIS country)
+	if useSypex && (refdata.CISCountries[country] || hasCISCandidate(candidates)) {
 		if info, err := sx.GetCityFull(ipStr); err == nil {
-			c := consensus.Candidate{Source: "sypex", Country: country}
-			// Some Sypex builds expose country.iso — use it when present
+			c := consensus.Candidate{Source: "sypex"}
 			if cMap, ok := info["country"].(map[string]interface{}); ok {
 				if iso, ok := cMap["iso"].(string); ok && iso != "" {
-					c.Country = strings.ToUpper(iso)
+					c.Country = strings.ToUpper(strings.TrimSpace(iso))
 				}
 			}
 			if cityMap, ok := info["city"].(map[string]interface{}); ok {
@@ -451,11 +487,10 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 				if name, ok := cityMap["name_ru"].(string); ok {
 					c.CityRu = name
 				}
-				if lat, ok := cityMap["lat"].(float64); ok && lat != 0 {
+				lat, _ := cityMap["lat"].(float64)
+				lon, _ := cityMap["lon"].(float64)
+				if lat != 0 || lon != 0 {
 					c.Latitude = lat
-					c.HasCoords = true
-				}
-				if lon, ok := cityMap["lon"].(float64); ok && lon != 0 {
 					c.Longitude = lon
 					c.HasCoords = true
 				}
@@ -473,6 +508,11 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 
 	// === Run consensus ===
 	merged := consensus.MergeCandidates(candidates, country)
+	finalCountry := strings.ToUpper(strings.TrimSpace(merged.Country))
+	if finalCountry == "" {
+		finalCountry = country
+		merged.Country = finalCountry
+	}
 	merged.RegistryCountry = country
 	if rirIdx != nil {
 		if cc := rirIdx.Country(prefix.Addr()); cc != "" {
@@ -480,22 +520,43 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 		}
 	}
 
+	// === Final country-city-coords consistency guard ===
+	// Even if every input source carried an upstream contradiction (e.g.
+	// country=DE with city=London), strip the contradictory city/coords
+	// rather than emitting an impossible country/city pair.
+	if merged.City != "" && geozip.IsForeignCityMismatch(finalCountry, merged.City, merged.Latitude, merged.Longitude, merged.HasCoords()) {
+		merged.City = ""
+		merged.State = ""
+		merged.Postal = ""
+		if merged.HasCoords() && !consensus.InCountryBBox(finalCountry, merged.Latitude, merged.Longitude) {
+			merged.Latitude = 0
+			merged.Longitude = 0
+		}
+		if merged.Confidence > 40 {
+			merged.Confidence = 40
+		}
+		stats.cityCountryFixed++
+	} else if merged.HasCoords() && !consensus.InCountryBBox(finalCountry, merged.Latitude, merged.Longitude) {
+		merged.Latitude = 0
+		merged.Longitude = 0
+	}
+
 	// === Coordinate normalization against the public GeoNames reference ===
-	// Pass the source city before output cleanup. geozip strips parenthetical
-	// labels internally before lookup.
-	if merged.City != "" && geozip.IsZipIndexLoaded() {
-		if lat, lon, ok := geozip.SnapCoordsToGeoNames(country, merged.City, merged.State,
+	// Always use finalCountry (the consensus country), NOT the DB-IP seed country.
+	if merged.City != "" && (geozip.IsZipIndexLoaded() || geozip.IsGazetteerLoaded()) {
+		if lat, lon, ok := geozip.SnapCoordsToGeoNames(finalCountry, merged.City, merged.State,
 			merged.Latitude, merged.Longitude); ok {
 			merged.Latitude = lat
 			merged.Longitude = lon
 			merged.Snapped = true
+			consensus.ApplySnapBonus(&merged)
 			stats.snapped++
 		}
 	}
 
 	// === ZIP enrichment from GeoNames ===
 	if merged.Postal == "" && merged.City != "" && geozip.IsZipIndexLoaded() {
-		if z := geozip.FindZipByCity(country, merged.State, merged.City); z != "" {
+		if z := geozip.FindZipByCityNear(finalCountry, merged.State, merged.City, merged.Latitude, merged.Longitude); z != "" {
 			merged.Postal = z
 			merged.Sources = append(merged.Sources, "geonames")
 			stats.zipFromGN++
@@ -504,7 +565,7 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 
 	// === Reverse: city from postal (when MaxMind only gave us the country + ZIP) ===
 	if merged.City == "" && merged.Postal != "" && geozip.IsZipIndexLoaded() {
-		if entry := geozip.FindCityByPostal(country, merged.Postal); entry != nil {
+		if entry := geozip.FindCityByPostalNear(finalCountry, merged.Postal, merged.Latitude, merged.Longitude); entry != nil {
 			merged.City = entry.City
 			if merged.State == "" {
 				merged.State = entry.State
@@ -513,6 +574,7 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 				merged.Latitude = entry.Latitude
 				merged.Longitude = entry.Longitude
 				merged.Snapped = true
+				consensus.ApplySnapBonus(&merged)
 			}
 			merged.Sources = append(merged.Sources, "geonames-rev")
 			stats.cityFromZip++
@@ -531,14 +593,23 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 
 	// === Write ===
 	if merged.Confidence >= MinConfidenceToWrite {
-		saveRecord(tree, csvOut, prefix, merged)
+		saveRecord(tree, csvOut, prefix, merged, buildTimestamp)
 	}
+}
+
+func hasCISCandidate(candidates []consensus.Candidate) bool {
+	for _, c := range candidates {
+		if refdata.CISCountries[c.Country] {
+			return true
+		}
+	}
+	return false
 }
 
 // saveRecord serialises a MergedRecord to MMDB or CSV, applying output-side
 // normalisation (coordinate rounding, state/city cleanup, dedup) right before
 // the bytes hit disk.
-func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, m consensus.MergedRecord) {
+func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, m consensus.MergedRecord, sourceUpdatedAt string) {
 	iso := m.Country
 	countryName := refdata.CountryNameMap[iso]
 	if countryName == "" {
@@ -567,23 +638,25 @@ func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, 
 	stateClean, cityClean := output.DedupeStateCity(m.State, m.City)
 
 	postal := m.Postal
-	cityGeonameID := geozip.FindCityGeonameID(iso, cityClean)
+	cityGeonameID := geozip.FindCityGeonameIDNear(iso, cityClean, lat, lon)
 	accuracyRadiusKm := accuracyRadius(m, prefix)
-	sourceUpdatedAt := time.Now().UTC().Format(time.RFC3339)
 	registryCountry := m.RegistryCountry
 	if registryCountry == "" {
 		registryCountry = iso
 	}
 
 	// Time zone is derived from the final coordinates selected by the merge step.
-	tzName := tzFinder.GetTimezoneName(lon, lat)
-	if tzName == "" {
-		tzName = "UTC"
+	// Avoid querying Null Island (0, 0) when no coordinates are known.
+	tzName := "UTC"
+	if lat != 0 || lon != 0 {
+		if tz := tzFinder.GetTimezoneName(lon, lat); tz != "" {
+			tzName = tz
+		}
 	}
 
 	if OutputMMDB {
-		_, ipNet, err := net.ParseCIDR(prefix.String())
-		if err != nil {
+		ipNet := prefixToIPNet(prefix)
+		if ipNet == nil {
 			return
 		}
 		location := mmdbtype.Map{
@@ -615,10 +688,11 @@ func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, 
 					"is_eu_member":  mmdbtype.Bool(refdata.EUMemberMap[iso]),
 				},
 			},
-			"location": mmdbtype.Map{},
+			"location": location,
 		}
-		rec["location"] = location
-		_ = tree.Insert(ipNet, rec)
+		if err := tree.Insert(ipNet, rec); err != nil {
+			log.Printf("mmdb insert %s: %v", prefix, err)
+		}
 	}
 	if csvOut != nil {
 		r := netipx.RangeOfPrefix(prefix)
@@ -631,6 +705,25 @@ func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, 
 			tzName, strconv.Itoa(accuracyRadiusKm), strconv.Itoa(m.Confidence),
 			sourceUpdatedAt,
 		})
+	}
+}
+
+func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
+	if !prefix.IsValid() {
+		return nil
+	}
+	prefix = prefix.Masked()
+	if prefix.Addr().Is4() {
+		ip4 := prefix.Addr().As4()
+		return &net.IPNet{
+			IP:   net.IP(ip4[:]),
+			Mask: net.CIDRMask(prefix.Bits(), 32),
+		}
+	}
+	ip6 := prefix.Addr().As16()
+	return &net.IPNet{
+		IP:   net.IP(ip6[:]),
+		Mask: net.CIDRMask(prefix.Bits(), 128),
 	}
 }
 

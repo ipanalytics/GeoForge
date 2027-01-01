@@ -87,10 +87,13 @@ func TestCleanState(t *testing.T) {
 
 func TestRepairMojibake(t *testing.T) {
 	cases := map[string]string{
-		"SÃ£o Paulo": "São Paulo",
-		"BogotÃ¡":    "Bogotá",
-		"MÃ¼nchen":   "München",
-		"Sanaâ€™a":   "Sana'a",
+		"SÃ£o Paulo":        "São Paulo",
+		"BogotÃ¡":           "Bogotá",
+		"MÃ¼nchen":          "München",
+		"Sanaâ€™a":          "Sana'a",
+		"CÃ\u00a0 Mau":      "Cà Mau",
+		"Berlin":            "Berlin",
+		"ChÃ¢teauroux":      "Châteauroux",
 	}
 	for in, want := range cases {
 		if got := RepairMojibake(in); got != want {

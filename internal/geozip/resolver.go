@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +33,7 @@ import (
 // public GeoNames place record instead of a provider-specific coordinate.
 
 const (
-	GeoNamesURL       = "http://download.geonames.org/export/zip/allCountries.zip"
+	GeoNamesURL       = "https://download.geonames.org/export/zip/allCountries.zip"
 	GeoNamesZip       = "allCountries.zip"
 	GeoNamesTxt       = "allCountries.txt"
 	GeoNamesCitiesURL = "https://download.geonames.org/export/dump/cities1000.zip"
@@ -92,7 +93,11 @@ func haversineKm(lat1, lon1, lat2, lon2 float64) float64 {
 	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
 		math.Cos(rad(lat1))*math.Cos(rad(lat2))*
 			math.Sin(dLon/2)*math.Sin(dLon/2)
-	return 2 * R * math.Asin(math.Sqrt(a))
+	rem := 1 - a
+	if rem < 0 {
+		rem = 0
+	}
+	return 2 * R * math.Atan2(math.Sqrt(a), math.Sqrt(rem))
 }
 
 // GeoEntry — one row from the GeoNames postal-code dump, augmented with
@@ -117,18 +122,37 @@ var zipIndex struct {
 type CityIDEntry struct {
 	GeonameID  uint32
 	Population int64
+	Latitude   float64
+	Longitude  float64
+}
+
+type GlobalCityEntry struct {
+	Country    string
+	Population int64
+	Latitude   float64
+	Longitude  float64
+}
+
+type countryBBox struct {
+	minLat, maxLat float64
+	minLon, maxLon float64
+	unrestricted   bool // true if longitudinal span covers ~360°
 }
 
 var cityIDIndex struct {
 	sync.RWMutex
-	byCity map[string]map[string]CityIDEntry // country -> normCity -> best geonameid
-	loaded bool
+	byCity    map[string]map[string][]CityIDEntry // country -> normCity -> entries (sorted by Population desc)
+	globalTop map[string]GlobalCityEntry          // normCity -> highest-pop city worldwide
+	bboxes    map[string]countryBBox              // country -> padded geographic bounding box
+	loaded    bool
 }
 
 func init() {
 	zipIndex.byCity = make(map[string]map[string][]*GeoEntry)
 	zipIndex.byPostal = make(map[string]map[string]*GeoEntry)
-	cityIDIndex.byCity = make(map[string]map[string]CityIDEntry)
+	cityIDIndex.byCity = make(map[string]map[string][]CityIDEntry)
+	cityIDIndex.globalTop = make(map[string]GlobalCityEntry)
+	cityIDIndex.bboxes = make(map[string]countryBBox)
 }
 
 // ----- Public lookup API ---------------------------------------------------
@@ -136,6 +160,14 @@ func init() {
 // FindZipByCity returns the best ZIP for (country, state, city). state can be
 // empty. Uses normalised matching for dashes, spaces, and transliteration.
 func FindZipByCity(country, state, city string) string {
+	return FindZipByCityNear(country, state, city, 0, 0)
+}
+
+// FindZipByCityNear returns the best ZIP for (country, state, city), using
+// optional coordinates (lat, lon) to pick the closest postal code when state
+// is empty or uses a different romanisation (e.g. "Bavaria" vs "Bayern").
+func FindZipByCityNear(country, state, city string, lat, lon float64) string {
+	country = strings.ToUpper(strings.TrimSpace(country))
 	if country == "" || city == "" {
 		return ""
 	}
@@ -143,13 +175,43 @@ func FindZipByCity(country, state, city string) string {
 	if len(entries) == 0 {
 		return ""
 	}
-	// If state given, prefer entries from the same state
+	hasCoords := lat != 0 || lon != 0
+
+	// If state given, prefer entries from the same state (and nearest if coords exist).
 	if state != "" {
 		stateNorm := strnorm.NormalizeName(state)
+		var best *GeoEntry
+		bestDist := math.MaxFloat64
 		for _, e := range entries {
-			if strnorm.NormalizeName(e.State) == stateNorm {
+			if strnorm.NormalizeName(e.State) != stateNorm {
+				continue
+			}
+			if !hasCoords {
 				return e.Postal
 			}
+			d := haversineKm(lat, lon, e.Latitude, e.Longitude)
+			if best == nil || d < bestDist {
+				best = e
+				bestDist = d
+			}
+		}
+		if best != nil {
+			return best.Postal
+		}
+	}
+
+	if hasCoords {
+		var best *GeoEntry
+		bestDist := math.MaxFloat64
+		for _, e := range entries {
+			d := haversineKm(lat, lon, e.Latitude, e.Longitude)
+			if best == nil || d < bestDist {
+				best = e
+				bestDist = d
+			}
+		}
+		if best != nil && bestDist <= 150.0 {
+			return best.Postal
 		}
 	}
 	return entries[0].Postal
@@ -158,40 +220,73 @@ func FindZipByCity(country, state, city string) string {
 // FindCityByPostal does the reverse — given a known ZIP, return the city/state.
 // This is used when a source provides a country and postal code but no city.
 func FindCityByPostal(country, postal string) *GeoEntry {
+	return FindCityByPostalNear(country, postal, 0, 0)
+}
+
+// FindCityByPostalNear looks up a city by postal code in `country`. When
+// non-zero coordinates (lat, lon) are supplied, the match is accepted only if
+// the postal code's location is within 150 km of (lat, lon), preventing a
+// mismatched postal code from injecting a city from across the country.
+func FindCityByPostalNear(country, postal string, lat, lon float64) *GeoEntry {
+	country = strings.ToUpper(strings.TrimSpace(country))
 	if country == "" || postal == "" {
 		return nil
 	}
 	zipIndex.RLock()
-	defer zipIndex.RUnlock()
 	cm, ok := zipIndex.byPostal[country]
 	if !ok {
+		zipIndex.RUnlock()
 		return nil
 	}
-	if e, ok := cm[postal]; ok {
-		return e
+	e, ok := cm[postal]
+	if !ok {
+		clean := strnorm.NormalizePostal(country, postal)
+		e = cm[clean]
 	}
-	// Try without spaces/dashes (Canada, UK)
-	clean := strnorm.NormalizePostal(country, postal)
-	if e, ok := cm[clean]; ok {
-		return e
+	zipIndex.RUnlock()
+	if e == nil {
+		return nil
 	}
-	return nil
+	if (lat != 0 || lon != 0) && (e.Latitude != 0 || e.Longitude != 0) {
+		if haversineKm(lat, lon, e.Latitude, e.Longitude) > 150.0 {
+			return nil
+		}
+	}
+	return e
 }
 
 func FindCityGeonameID(country, city string) uint32 {
+	return FindCityGeonameIDNear(country, city, 0, 0)
+}
+
+// FindCityGeonameIDNear returns the GeoNames city ID for (country, city),
+// using optional coordinates (lat, lon) to disambiguate homonym cities within
+// the same country (e.g. Springfield IL vs Springfield MA).
+func FindCityGeonameIDNear(country, city string, lat, lon float64) uint32 {
+	country = strings.ToUpper(strings.TrimSpace(country))
 	if country == "" || city == "" {
 		return 0
 	}
-	cityIDIndex.RLock()
-	defer cityIDIndex.RUnlock()
-	cm, ok := cityIDIndex.byCity[strings.ToUpper(country)]
-	if !ok {
+	entries := lookupGazetteerEntries(country, city)
+	if len(entries) == 0 {
 		return 0
 	}
-	if e, ok := cm[strnorm.NormalizeName(output.CleanCity(city))]; ok {
-		return e.GeonameID
+	if len(entries) == 1 || (lat == 0 && lon == 0) {
+		return entries[0].GeonameID
 	}
-	return 0
+	bestIdx := -1
+	bestDist := math.MaxFloat64
+	for i, e := range entries {
+		d := haversineKm(lat, lon, e.Latitude, e.Longitude)
+		if d <= 150.0 && d < bestDist {
+			bestDist = d
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return entries[bestIdx].GeonameID
+	}
+	return entries[0].GeonameID
 }
 
 // SnapCoordsToGeoNames returns GeoNames coordinates for a city, but only if
@@ -199,41 +294,243 @@ func FindCityGeonameID(country, city string) uint32 {
 // final coordinates aligned with a public place reference when the match is
 // credible.
 //
+// Searches the postal index first (preferring state-matched and nearest
+// entries), then falls back to the GeoNames cities1000 gazetteer for countries
+// not covered by the postal dump.
+//
 // If inLat/inLon are zero, we return GeoNames coords unconditionally.
 // Returns (lat, lon, ok).
 func SnapCoordsToGeoNames(country, city, state string, inLat, inLon float64) (float64, float64, bool) {
+	country = strings.ToUpper(strings.TrimSpace(country))
 	if country == "" || city == "" {
 		return 0, 0, false
 	}
-	entries := lookupCityEntries(country, city)
-	if len(entries) == 0 {
-		return 0, 0, false
+	hasInCoords := inLat != 0 || inLon != 0
+
+	if entries := lookupCityEntries(country, city); len(entries) > 0 {
+		if lat, lon, ok := pickBestZipCoords(entries, state, inLat, inLon, hasInCoords); ok {
+			return lat, lon, true
+		}
 	}
-	// Choose entry: state-match if possible, else first
-	chosen := entries[0]
+
+	// Fallback to cities1000 gazetteer (covers countries missing from postal dump).
+	if gEntries := lookupGazetteerEntries(country, city); len(gEntries) > 0 {
+		if !hasInCoords {
+			return gEntries[0].Latitude, gEntries[0].Longitude, true
+		}
+		var best CityIDEntry
+		bestDist := math.MaxFloat64
+		for _, e := range gEntries {
+			d := haversineKm(inLat, inLon, e.Latitude, e.Longitude)
+			if d < bestDist {
+				bestDist = d
+				best = e
+			}
+		}
+		if bestDist <= 100.0 {
+			return best.Latitude, best.Longitude, true
+		}
+	}
+	return 0, 0, false
+}
+
+func pickBestZipCoords(entries []*GeoEntry, state string, inLat, inLon float64, hasInCoords bool) (float64, float64, bool) {
+	if !hasInCoords {
+		if state != "" {
+			stateNorm := strnorm.NormalizeName(state)
+			for _, e := range entries {
+				if strnorm.NormalizeName(e.State) == stateNorm {
+					return e.Latitude, e.Longitude, true
+				}
+			}
+		}
+		return entries[0].Latitude, entries[0].Longitude, true
+	}
+
+	// Prefer nearest state-matched entry within 100 km.
 	if state != "" {
 		stateNorm := strnorm.NormalizeName(state)
+		var best *GeoEntry
+		bestDist := math.MaxFloat64
 		for _, e := range entries {
-			if strnorm.NormalizeName(e.State) == stateNorm {
-				chosen = e
-				break
+			if strnorm.NormalizeName(e.State) != stateNorm {
+				continue
+			}
+			d := haversineKm(inLat, inLon, e.Latitude, e.Longitude)
+			if d <= 100.0 && d < bestDist {
+				bestDist = d
+				best = e
+			}
+		}
+		if best != nil {
+			return best.Latitude, best.Longitude, true
+		}
+	}
+
+	// Otherwise pick the nearest entry across all entries for this city within 100 km.
+	var best *GeoEntry
+	bestDist := math.MaxFloat64
+	for _, e := range entries {
+		d := haversineKm(inLat, inLon, e.Latitude, e.Longitude)
+		if d <= 100.0 && d < bestDist {
+			bestDist = d
+			best = e
+		}
+	}
+	if best != nil {
+		return best.Latitude, best.Longitude, true
+	}
+	return 0, 0, false
+}
+
+// InCountryBBox checks whether (lat, lon) lies inside the dynamically computed
+// GeoNames bounding box for `country`. Returns (inBox, known); when `known` is
+// false, the caller should fall back to static bounding boxes.
+func InCountryBBox(country string, lat, lon float64) (bool, bool) {
+	country = strings.ToUpper(strings.TrimSpace(country))
+	if country == "" {
+		return true, false
+	}
+	cityIDIndex.RLock()
+	bb, ok := cityIDIndex.bboxes[country]
+	cityIDIndex.RUnlock()
+	if !ok {
+		return true, false
+	}
+	if lat < bb.minLat || lat > bb.maxLat {
+		return false, true
+	}
+	if bb.unrestricted {
+		return true, true
+	}
+	if bb.minLon > bb.maxLon {
+		return lon >= bb.minLon || lon <= bb.maxLon, true
+	}
+	return lon >= bb.minLon && lon <= bb.maxLon, true
+}
+
+// IsForeignCityMismatch reports whether (country, city) is provably
+// inconsistent according to GeoNames — for example country="DE", city="London".
+//
+// Conservative by design so small local towns missing from GeoNames are NOT
+// falsely rejected:
+//  1. If `city` exists in `country` (in either cities1000 or postal index):
+//     - valid unless `hasCoords` is true AND coords are outside `country`'s
+//       bbox AND a matching city in another country is within 100 km of coords
+//       (catches homonyms like country="US", city="London", coords=London UK).
+//  2. If `city` does NOT exist in `country`:
+//     - flagged only when `country` is covered by cities1000 AND `city` is a
+//       known city in a DIFFERENT country (population >= 50,000, or within
+//       100 km of the provided coordinates with population >= 10,000).
+func IsForeignCityMismatch(country, city string, lat, lon float64, hasCoords bool) bool {
+	country = strings.ToUpper(strings.TrimSpace(country))
+	if country == "" || city == "" {
+		return false
+	}
+	cityIDIndex.RLock()
+	gazLoaded := cityIDIndex.loaded
+	countryCovered := gazLoaded && len(cityIDIndex.byCity[country]) > 0
+	cityIDIndex.RUnlock()
+
+	if !gazLoaded {
+		return false
+	}
+
+	inCountry := len(lookupGazetteerEntries(country, city)) > 0 || len(lookupCityEntries(country, city)) > 0
+	if inCountry {
+		if !hasCoords {
+			return false
+		}
+		if inBox, known := InCountryBBox(country, lat, lon); known && !inBox {
+			if g, ok := lookupGlobalTopCity(city); ok && g.Country != country {
+				if haversineKm(lat, lon, g.Latitude, g.Longitude) <= 100.0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if !countryCovered {
+		return false
+	}
+	g, ok := lookupGlobalTopCity(city)
+	if !ok || g.Country == "" || g.Country == country {
+		return false
+	}
+	if g.Population >= 50000 {
+		return true
+	}
+	if hasCoords && g.Population >= 10000 && haversineKm(lat, lon, g.Latitude, g.Longitude) <= 100.0 {
+		return true
+	}
+	return false
+}
+
+func lookupGlobalTopCity(city string) (GlobalCityEntry, bool) {
+	cleaned := output.CleanCity(city)
+	norm := strnorm.NormalizeName(cleaned)
+	if norm == "" {
+		return GlobalCityEntry{}, false
+	}
+	cityIDIndex.RLock()
+	defer cityIDIndex.RUnlock()
+	if g, ok := cityIDIndex.globalTop[norm]; ok {
+		return g, true
+	}
+	if strnorm.ContainsCyrillic(norm) {
+		if lat, ok := strnorm.CyrToKnownLatin[norm]; ok {
+			if g, ok := cityIDIndex.globalTop[lat]; ok {
+				return g, true
+			}
+		}
+		translit := strnorm.TransliterateRuToEn(norm)
+		if g, ok := cityIDIndex.globalTop[translit]; ok {
+			return g, true
+		}
+	}
+	return GlobalCityEntry{}, false
+}
+
+func lookupGazetteerEntries(country, city string) []CityIDEntry {
+	cityIDIndex.RLock()
+	defer cityIDIndex.RUnlock()
+	cm, ok := cityIDIndex.byCity[country]
+	if !ok {
+		return nil
+	}
+	cleaned := output.CleanCity(city)
+	norm := strnorm.NormalizeName(cleaned)
+	if norm == "" {
+		return nil
+	}
+	if entries, ok := cm[norm]; ok && len(entries) > 0 {
+		return entries
+	}
+	if strnorm.ContainsCyrillic(norm) {
+		if lat, ok := strnorm.CyrToKnownLatin[norm]; ok {
+			if entries, ok := cm[lat]; ok && len(entries) > 0 {
+				return entries
+			}
+		}
+		translit := strnorm.TransliterateRuToEn(norm)
+		if entries, ok := cm[translit]; ok && len(entries) > 0 {
+			return entries
+		}
+	} else if cyrs, ok := strnorm.LatinToKnownCyr[norm]; ok {
+		for _, cyr := range cyrs {
+			if entries, ok := cm[cyr]; ok && len(entries) > 0 {
+				return entries
 			}
 		}
 	}
-	// Sanity gate: if input coords exist, GeoNames coords must be reasonably
-	// close. Otherwise we'd snap "Moscow, Idaho" to "Moscow, Russia".
-	if inLat != 0 || inLon != 0 {
-		d := haversineKm(inLat, inLon, chosen.Latitude, chosen.Longitude)
-		if d > 100.0 {
-			return 0, 0, false
-		}
-	}
-	return chosen.Latitude, chosen.Longitude, true
+	return nil
 }
 
 // lookupCityEntries normalises the city name and returns matching entries,
 // trying transliteration as a fallback.
 func lookupCityEntries(country, city string) []*GeoEntry {
+	country = strings.ToUpper(strings.TrimSpace(country))
 	zipIndex.RLock()
 	defer zipIndex.RUnlock()
 	cm, ok := zipIndex.byCity[country]
@@ -248,21 +545,22 @@ func lookupCityEntries(country, city string) []*GeoEntry {
 	if entries, ok := cm[norm]; ok && len(entries) > 0 {
 		return entries
 	}
-	// If input was Cyrillic, try transliteration
+	// If input was Cyrillic, try known Latin mapping and transliteration
 	if strnorm.ContainsCyrillic(norm) {
+		if lat, ok := strnorm.CyrToKnownLatin[norm]; ok {
+			if entries, ok := cm[lat]; ok && len(entries) > 0 {
+				return entries
+			}
+		}
 		translit := strnorm.TransliterateRuToEn(norm)
 		if entries, ok := cm[translit]; ok && len(entries) > 0 {
 			return entries
 		}
-	}
-	// If input was Latin, try mapping to known Cyrillic
-	if !strnorm.ContainsCyrillic(norm) {
-		// Reverse-lookup the strnorm.CyrToKnownLatin map (rare but cheap)
-		for cyr, lat := range strnorm.CyrToKnownLatin {
-			if lat == norm {
-				if entries, ok := cm[cyr]; ok && len(entries) > 0 {
-					return entries
-				}
+	} else if cyrs, ok := strnorm.LatinToKnownCyr[norm]; ok {
+		// O(1) reverse lookup into known Cyrillic city names
+		for _, cyr := range cyrs {
+			if entries, ok := cm[cyr]; ok && len(entries) > 0 {
+				return entries
 			}
 		}
 	}
@@ -312,7 +610,7 @@ func LoadGeoNamesZIP() error {
 		}
 	}
 
-	return indexFile(txtPath)
+	return indexFile(txtPath, true)
 }
 
 func LoadGeoNamesGazetteer() error {
@@ -334,7 +632,7 @@ func LoadGeoNamesGazetteer() error {
 		}
 	}
 
-	return indexGazetteerFile(txtPath)
+	return indexGazetteerFile(txtPath, true)
 }
 
 type ProgressBar struct {
@@ -371,7 +669,8 @@ func (pb *ProgressBar) Update(n int64) {
 func (pb *ProgressBar) Finish() { fmt.Printf("\n%s", CR) }
 
 func download(url, destPath string) error {
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Get(url)
 	if err != nil {
 		return err
 	}
@@ -457,14 +756,17 @@ func unzipFileTo(zipPath, destDir, txtName string) error {
 // indexFile parses the tab-separated GeoNames file and builds both indexes.
 // Format (12 cols): country, postal, place, admin1, admin1code, admin2,
 // admin2code, admin3, admin3code, latitude, longitude, accuracy.
-func indexFile(path string) error {
+func indexFile(path string, verbose bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 	info, _ := file.Stat()
-	pb := NewProgressBar(info.Size(), "   Index")
+	var pb *ProgressBar
+	if verbose {
+		pb = NewProgressBar(info.Size(), "   Index")
+	}
 
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
@@ -474,6 +776,8 @@ func indexFile(path string) error {
 
 	zipIndex.Lock()
 	defer zipIndex.Unlock()
+	zipIndex.byCity = make(map[string]map[string][]*GeoEntry)
+	zipIndex.byPostal = make(map[string]map[string]*GeoEntry)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -573,16 +877,20 @@ func indexFile(path string) error {
 		}
 
 		count++
-		if time.Since(lastUpdate) > 100*time.Millisecond {
+		if pb != nil && time.Since(lastUpdate) > 100*time.Millisecond {
 			pb.Update(bytesRead - pb.Current)
 			lastUpdate = time.Now()
 		}
 	}
-	pb.Update(bytesRead - pb.Current)
-	pb.Finish()
+	if pb != nil {
+		pb.Update(bytesRead - pb.Current)
+		pb.Finish()
+	}
 	zipIndex.loaded = true
-	fmt.Printf("%s+ Indexed:%s %d records, %d unique cities, %d postal codes\n",
-		CG, CR, count, cities, postals)
+	if verbose {
+		fmt.Printf("%s+ Indexed:%s %d records, %d unique cities, %d postal codes\n",
+			CG, CR, count, cities, postals)
+	}
 	return scanner.Err()
 }
 
@@ -594,14 +902,17 @@ func indexFile(path string) error {
 // 0 geonameid, 1 name, 2 asciiname, 3 alternatenames, 4 latitude,
 // 5 longitude, 6 feature class, 7 feature code, 8 country code, ...
 // 14 population.
-func indexGazetteerFile(path string) error {
+func indexGazetteerFile(path string, verbose bool) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 	info, _ := file.Stat()
-	pb := NewProgressBar(info.Size(), "   Index")
+	var pb *ProgressBar
+	if verbose {
+		pb = NewProgressBar(info.Size(), "   Index")
+	}
 
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
@@ -611,7 +922,15 @@ func indexGazetteerFile(path string) error {
 
 	cityIDIndex.Lock()
 	defer cityIDIndex.Unlock()
-	cityIDIndex.byCity = make(map[string]map[string]CityIDEntry)
+	cityIDIndex.byCity = make(map[string]map[string][]CityIDEntry)
+	cityIDIndex.globalTop = make(map[string]GlobalCityEntry)
+	cityIDIndex.bboxes = make(map[string]countryBBox)
+
+	type countryCoords struct {
+		minLat, maxLat float64
+		lons           []float64
+	}
+	coordAccum := make(map[string]*countryCoords)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -631,37 +950,178 @@ func indexGazetteerFile(path string) error {
 		if country == "" {
 			continue
 		}
+		lat, _ := strconv.ParseFloat(parts[4], 64)
+		lon, _ := strconv.ParseFloat(parts[5], 64)
 		pop, _ := strconv.ParseInt(parts[14], 10, 64)
-		entry := CityIDEntry{GeonameID: uint32(id64), Population: pop}
-		names := []string{parts[1], parts[2]}
-		if parts[3] != "" {
-			names = append(names, strings.Split(parts[3], ",")...)
+		entry := CityIDEntry{
+			GeonameID:  uint32(id64),
+			Population: pop,
+			Latitude:   lat,
+			Longitude:  lon,
 		}
-		for _, name := range names {
-			norm := strnorm.NormalizeName(output.CleanCity(name))
+
+		if lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && (lat != 0 || lon != 0) {
+			acc := coordAccum[country]
+			if acc == nil {
+				acc = &countryCoords{minLat: lat, maxLat: lat}
+				coordAccum[country] = acc
+			} else {
+				if lat < acc.minLat {
+					acc.minLat = lat
+				}
+				if lat > acc.maxLat {
+					acc.maxLat = lat
+				}
+			}
+			acc.lons = append(acc.lons, lon)
+		}
+
+		canonicalNames := []string{parts[1], parts[2]}
+		var altNames []string
+		if parts[3] != "" {
+			altNames = strings.Split(parts[3], ",")
+		}
+
+		if cityIDIndex.byCity[country] == nil {
+			cityIDIndex.byCity[country] = make(map[string][]CityIDEntry)
+		}
+		seenForRow := make(map[string]struct{}, 4)
+
+		addName := func(raw string, isCanonical bool) {
+			norm := strnorm.NormalizeName(output.CleanCity(raw))
 			if norm == "" {
-				continue
+				return
 			}
-			if cityIDIndex.byCity[country] == nil {
-				cityIDIndex.byCity[country] = make(map[string]CityIDEntry)
+			if _, dup := seenForRow[norm]; dup {
+				return
 			}
-			if old, ok := cityIDIndex.byCity[country][norm]; !ok || entry.Population > old.Population {
-				cityIDIndex.byCity[country][norm] = entry
-				aliases++
+			seenForRow[norm] = struct{}{}
+
+			list := cityIDIndex.byCity[country][norm]
+			// Insert keeping list sorted by Population descending.
+			inserted := false
+			for i := range list {
+				if list[i].GeonameID == entry.GeonameID {
+					inserted = true
+					break
+				}
+				if entry.Population > list[i].Population {
+					list = append(list, CityIDEntry{})
+					copy(list[i+1:], list[i:])
+					list[i] = entry
+					inserted = true
+					break
+				}
+			}
+			if !inserted {
+				list = append(list, entry)
+			}
+			cityIDIndex.byCity[country][norm] = list
+			aliases++
+
+			// Global foreign-city index: include canonical names and non-short
+			// alternate names (>= 4 runes) for cities with meaningful population
+			// so short airport/region codes in alternatenames never cause false hits.
+			if pop >= 10000 && (isCanonical || len([]rune(norm)) >= 4) && !isAllDigits(norm) {
+				if old, ok := cityIDIndex.globalTop[norm]; !ok || pop > old.Population {
+					cityIDIndex.globalTop[norm] = GlobalCityEntry{
+						Country:    country,
+						Population: pop,
+						Latitude:   lat,
+						Longitude:  lon,
+					}
+				}
 			}
 		}
 
+		for _, name := range canonicalNames {
+			addName(name, true)
+		}
+		for _, name := range altNames {
+			addName(name, false)
+		}
+
 		count++
-		if time.Since(lastUpdate) > 100*time.Millisecond {
+		if pb != nil && time.Since(lastUpdate) > 100*time.Millisecond {
 			pb.Update(bytesRead - pb.Current)
 			lastUpdate = time.Now()
 		}
 	}
-	pb.Update(bytesRead - pb.Current)
-	pb.Finish()
+
+	// Build padded per-country bounding boxes with minimal longitudinal arc
+	// (handles antimeridian-crossing countries like RU, US, FJ, NZ, KI cleanly).
+	const bboxPad = 2.0
+	for cc, acc := range coordAccum {
+		cityIDIndex.bboxes[cc] = computeCountryBBox(acc.minLat, acc.maxLat, acc.lons, bboxPad)
+	}
+
+	if pb != nil {
+		pb.Update(bytesRead - pb.Current)
+		pb.Finish()
+	}
 	cityIDIndex.loaded = true
-	fmt.Printf("%s+ Indexed:%s %d city records, %d city aliases\n", CG, CR, count, aliases)
+	if verbose {
+		fmt.Printf("%s+ Indexed:%s %d city records, %d city aliases, %d country bboxes\n",
+			CG, CR, count, aliases, len(cityIDIndex.bboxes))
+	}
 	return scanner.Err()
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if (r < '0' || r > '9') && r != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func computeCountryBBox(minLat, maxLat float64, lons []float64, pad float64) countryBBox {
+	bb := countryBBox{
+		minLat: math.Max(-90, minLat-pad),
+		maxLat: math.Min(90, maxLat+pad),
+	}
+	if len(lons) == 0 {
+		bb.unrestricted = true
+		return bb
+	}
+	sort.Float64s(lons)
+	if len(lons) == 1 {
+		bb.minLon = wrapLon(lons[0] - pad)
+		bb.maxLon = wrapLon(lons[0] + pad)
+		return bb
+	}
+
+	// Find the largest angular gap between consecutive sorted longitudes
+	// (including the wrap-around gap across ±180°).
+	maxGap := (lons[0] + 360.0) - lons[len(lons)-1]
+	gapAfter := len(lons) - 1
+	for i := 0; i < len(lons)-1; i++ {
+		if gap := lons[i+1] - lons[i]; gap > maxGap {
+			maxGap = gap
+			gapAfter = i
+		}
+	}
+	span := 360.0 - maxGap
+	if span+2*pad >= 355.0 {
+		bb.unrestricted = true
+		return bb
+	}
+	startIdx := (gapAfter + 1) % len(lons)
+	endIdx := gapAfter
+	bb.minLon = wrapLon(lons[startIdx] - pad)
+	bb.maxLon = wrapLon(lons[endIdx] + pad)
+	return bb
+}
+
+func wrapLon(lon float64) float64 {
+	for lon < -180 {
+		lon += 360
+	}
+	for lon > 180 {
+		lon -= 360
+	}
+	return lon
 }
 
 // ClearZipIndex frees the in-memory indexes once the build is complete.
@@ -678,4 +1138,21 @@ func IsZipIndexLoaded() bool {
 	zipIndex.RLock()
 	defer zipIndex.RUnlock()
 	return zipIndex.loaded
+}
+
+func IsGazetteerLoaded() bool {
+	cityIDIndex.RLock()
+	defer cityIDIndex.RUnlock()
+	return cityIDIndex.loaded
+}
+
+// LoadGazetteerFile loads a GeoNames cities1000-format file directly from path.
+// Useful for tools like qualitycheck and tests.
+func LoadGazetteerFile(path string) error {
+	return indexGazetteerFile(path, false)
+}
+
+// LoadZipFile loads a GeoNames postal-code file directly from path.
+func LoadZipFile(path string) error {
+	return indexFile(path, false)
 }
