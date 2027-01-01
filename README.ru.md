@@ -119,16 +119,19 @@ scripts/
 
 ## Источники данных
 
-| Source                | Role                           |
-| --------------------- | ------------------------------ |
-| DB-IP Lite            | Обязательный затравочный набор префиксов |
-| MaxMind GeoLite2 City | Базовая линия консенсуса       |
-| IP2Location LITE DB5  | Независимый геолокационный сигнал |
-| Sypex Geo City        | Обогащение с фокусом на СНГ    |
-| RFC 8805 geofeeds     | Коррекции, публикуемые операторами |
-| RIR delegated stats   | Страновая атрибуция по данным реестров |
-| GeoNames postal dump  | Обогащение почтовыми индексами |
-| GeoNames cities1000   | Сопоставление городов с geoname |
+| Source                     | Role                                               |
+| -------------------------- | -------------------------------------------------- |
+| DB-IP City & ASN Lite      | Обязательный набор префиксов (IPv4 + IPv6) и ASN   |
+| MaxMind GeoLite2 City/ASN  | Базовая линия консенсуса и ASN                     |
+| IP2Location LITE DB11/DB5  | Независимый гео-сигнал (+ ZIP-коды в DB11)         |
+| Sypex Geo City             | Обогащение с фокусом на СНГ                        |
+| RFC 8805 geofeeds          | Starlink, Apple Private Relay, OpenGeoFeed, GeolocateMuch |
+| Cloud IP ranges            | AWS, Google Cloud, Cloudflare (регион + datacenter)|
+| PeeringDB                  | Тип сети (`isp`, `hosting`, `business`, `education`)|
+| Privacy & Threat lists     | Tor Exit, X4BNet VPN/DC, Spamhaus DROP, BlackRoute |
+| RIR delegated stats        | Страновая атрибуция по реестрам (IPv4 + IPv6)      |
+| GeoNames postal & cities   | ZIP-коды, `city_geoname_id`, bbox и валидация стран|
+| RIPE Atlas probes          | Эталонный GPS-бенчмарк точности в `qualitycheck`   |
 
 GeoForge разделяет сбор источников и генерацию выходных данных, что позволяет выполнять частичные сборки, когда некоторые наборы данных недоступны.
 
@@ -196,6 +199,7 @@ AUTO_DOWNLOAD=0 ./geo.sh
 | `source_updated_at` | Метка времени сборки в UTC            |
 | `country_metadata`  | Метаданные страны/валюты/телефонного кода |
 | `location`          | Итоговый объект геолокации            |
+| `network`           | ASN, тип сети, облако и флаги рисков  |
 
 ### Поля location
 
@@ -207,11 +211,29 @@ AUTO_DOWNLOAD=0 ./geo.sh
 | `subdivision_name`      | Нормализованный административный регион |
 | `city_geoname_id`       | Идентификатор города GeoNames         |
 | `city_name`             | Нормализованный город                 |
+| `city_names`            | Мультиязычная карта названий (`en`, `ru`) |
 | `postal_code`           | Консенсусный почтовый индекс          |
 | `latitude`              | Округлённая широта                    |
 | `longitude`             | Округлённая долгота                   |
 | `time_zone`             | Вычисленный часовой пояс              |
 | `accuracy_radius_km`    | Консервативная оценка точности        |
+
+### Поля network
+
+| Поле               | Описание                                                       |
+| ------------------ | -------------------------------------------------------------- |
+| `asn`              | Номер автономной системы (GeoLite2-ASN / DB-IP ASN)            |
+| `as_org`           | Название организации-владельца ASN                             |
+| `network_type`     | Тип сети (`isp`, `hosting`, `business`, `education`, `content`, `backbone`) |
+| `cloud_provider`   | Облачный провайдер (`aws`, `gcp`, `cloudflare`)                |
+| `is_datacenter`    | Трафик дата-центра / облачного хостинга                        |
+| `is_mobile`        | Мобильный оператор (MNO / сотовая сеть, радиус ≥ 150 км)       |
+| `is_vpn`           | Известный VPN-диапазон                                         |
+| `is_tor`           | Выходной узел сети Tor                                         |
+| `is_private_relay` | Выходной диапазон Apple iCloud Private Relay                   |
+| `is_anycast`       | Anycast-сеть (Cloudflare, публичные DNS и др.)                 |
+| `is_bogon`         | Приватный / зарезервированный диапазон (RFC 6890, CGNAT и др.) |
+| `is_threat`        | Совпадение с фидами угроз (Spamhaus DROP / BlackRoute)         |
 
 ---
 
@@ -270,6 +292,8 @@ release/geo-quality-report.txt
 * добавленные/удалённые префиксы
 * регрессии по стране/городу
 * обнаружение искажений кодировки (mojibake)
+* проверка согласованности «страна ↔ город» и «координаты внутри bbox страны»
+* эталонный GPS-бенчмарк по активным зондам RIPE Atlas (точность страны, медианная ошибка в км, % попаданий в 50/100 км)
 * контрольные smoke-запросы к MMDB
 
 Включение строгого режима:

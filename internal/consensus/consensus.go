@@ -30,6 +30,7 @@ type MergedRecord struct {
 	RegistryCountry string
 	State           string
 	City            string
+	CityRu          string
 	Postal          string
 	Latitude        float64
 	Longitude       float64
@@ -105,22 +106,59 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 	}
 
 	// 1. Pre-validate on a local copy so caller's slice is never mutated.
+	// Also collect country-level votes (including country-only geofeeds and
+	// ipinfo) for Stage 1 country consensus.
 	valid := make([]Candidate, 0, len(candidates))
+	countryVotes := make(map[string]int)
+	countryBestRank := make(map[string]int)
 	for _, c := range candidates {
+		normCC := normalizeCountryCode(c.Country)
+		if normCC != "" {
+			w := countryVoteWeight(c.Source, normCC)
+			if w > 0 {
+				countryVotes[normCC] += w
+				r := refdata.PriorityRank(c.Source, normCC)
+				if old, ok := countryBestRank[normCC]; !ok || r < old {
+					countryBestRank[normCC] = r
+				}
+			}
+		}
 		c.Trust = preValidateTrust(&c, fallbackCountry)
 		if c.Trust > 0 {
 			valid = append(valid, c)
 		}
 	}
+
+	// Stage 1: Country Consensus (weighted majority vote across all sources).
+	// Prevents a single outlier from overriding 2+ sources that agree on the
+	// country even if they disagree on which city inside that country.
+	winningCountry := pickWinningCountry(countryVotes, countryBestRank, fallbackCountry)
+
 	if len(valid) == 0 {
-		return MergedRecord{Country: fallbackCountry}
+		return MergedRecord{Country: winningCountry}
 	}
 
-	// 2. Find consensus cluster (largest mutually-agreeing same-country subset).
-	cluster := findConsensusCluster(valid, fallbackCountry)
+	// Stage 2: Filter valid city/geo candidates to winningCountry (when any exist).
+	stage2 := make([]Candidate, 0, len(valid))
+	for _, c := range valid {
+		if winningCountry == "" || c.Country == "" || strings.EqualFold(c.Country, winningCountry) {
+			stage2 = append(stage2, c)
+		}
+	}
+	if len(stage2) == 0 {
+		// Country won by country-only signals (e.g. verified country-only geofeed
+		// + ipinfo), and no city-level candidate exists for that country.
+		return MergedRecord{
+			Country:    winningCountry,
+			Confidence: 40,
+		}
+	}
 
-	// 3. Determine cluster's country (all non-empty countries in a clique match).
-	clusterCountry := clusterCountryCode(cluster, fallbackCountry)
+	// 2. Find consensus cluster (largest mutually-agreeing subset in winningCountry).
+	cluster := findConsensusCluster(stage2, winningCountry)
+
+	// 3. Determine cluster's country.
+	clusterCountry := clusterCountryCode(cluster, winningCountry)
 
 	// 4. Pick primary inside the cluster by per-country priority.
 	ordered := orderByPriority(cluster, clusterCountry)
@@ -133,6 +171,7 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 		Country: primary.Country,
 		State:   primary.State,
 		City:    primary.City,
+		CityRu:  primary.CityRu,
 		Postal:  primary.Postal,
 		Sources: []string{primary.Source},
 	}
@@ -152,7 +191,7 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 
 	// 6. Allow same-country, non-contradicting candidates OUTSIDE the cluster
 	// to fill empty administrative fields only.
-	for _, c := range valid {
+	for _, c := range stage2 {
 		if inSlice(cluster, c) {
 			continue
 		}
@@ -160,9 +199,45 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 	}
 
 	// 7. Confidence
-	result.Confidence = computeConfidence(result, cluster, len(valid))
+	result.Confidence = computeConfidence(result, cluster, len(stage2))
 
 	return result
+}
+
+func countryVoteWeight(source, country string) int {
+	switch source {
+	case "geofeed-verified", "geofeed":
+		return 3
+	case "sypex":
+		if refdata.CISCountries[country] {
+			return 2
+		}
+		return 1
+	case "maxmind", "ip2loc", "ipinfo":
+		return 2
+	case "geofeed-public", "dbip", "asn-hint":
+		return 1
+	default:
+		return 1
+	}
+}
+
+func pickWinningCountry(votes map[string]int, bestRank map[string]int, fallback string) string {
+	bestCC := ""
+	bestVotes := 0
+	bestPri := 10000
+	for cc, v := range votes {
+		pri := bestRank[cc]
+		if v > bestVotes || (v == bestVotes && pri < bestPri) || (v == bestVotes && pri == bestPri && cc < bestCC) {
+			bestCC = cc
+			bestVotes = v
+			bestPri = pri
+		}
+	}
+	if bestCC != "" {
+		return bestCC
+	}
+	return fallback
 }
 
 // ApplySnapBonus applies the +5 GeoNames coordinate-snapping confidence bonus
@@ -466,6 +541,10 @@ func enrichWith(result MergedRecord, c Candidate, s MatchScore) MergedRecord {
 		// Free donation of any empty field
 		if result.City == "" && c.City != "" {
 			result.City = c.City
+			contributed = true
+		}
+		if result.CityRu == "" && c.CityRu != "" {
+			result.CityRu = c.CityRu
 			contributed = true
 		}
 		if (result.State == "" || strnorm.IsISO3166Subdivision(result.State)) &&

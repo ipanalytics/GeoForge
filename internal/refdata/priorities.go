@@ -16,33 +16,33 @@ package refdata
 // This is a TIE-BREAKER, not the only signal. Consensus voting still wins
 // over priority: if 2 of 3 sources agree on the city, that beats priority.
 var SourcePriority = map[string][]string{
-	// CIS countries — Sypex first
-	"RU": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"BY": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"UA": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"KZ": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"KG": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"UZ": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"TJ": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"AM": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"AZ": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
-	"MD": {"geofeed", "sypex", "ip2loc", "maxmind", "dbip"},
+	// CIS countries — Sypex first after verified geofeeds
+	"RU": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"BY": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"UA": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"KZ": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"KG": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"UZ": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"TJ": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"AM": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"AZ": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"MD": {"geofeed-verified", "geofeed", "sypex", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
 
 	// Asian markets where IP2Location historically excels
-	"CN": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"JP": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"KR": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"VN": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"TH": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"MY": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"SG": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"ID": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"PH": {"geofeed", "ip2loc", "maxmind", "dbip"},
-	"IN": {"geofeed", "ip2loc", "maxmind", "dbip"},
+	"CN": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"JP": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"KR": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"VN": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"TH": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"MY": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"SG": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"ID": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"PH": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
+	"IN": {"geofeed-verified", "geofeed", "ip2loc", "maxmind", "ipinfo", "geofeed-public", "dbip"},
 }
 
 // DefaultPriority is used for countries not in the table above.
-var DefaultPriority = []string{"geofeed", "maxmind", "ip2loc", "dbip"}
+var DefaultPriority = []string{"geofeed-verified", "geofeed", "maxmind", "ip2loc", "ipinfo", "geofeed-public", "dbip"}
 
 // CISCountries — used by the orchestrator to decide whether to query Sypex.
 var CISCountries = map[string]bool{

@@ -16,19 +16,78 @@ import (
 
 const defaultMaxIPv4Bits = 24
 
+type u128 struct {
+	hi uint64
+	lo uint64
+}
+
+func u128FromAddr6(addr netip.Addr) u128 {
+	b := addr.As16()
+	return u128{
+		hi: binary.BigEndian.Uint64(b[0:8]),
+		lo: binary.BigEndian.Uint64(b[8:16]),
+	}
+}
+
+func u128Cmp(a, b u128) int {
+	if a.hi < b.hi {
+		return -1
+	}
+	if a.hi > b.hi {
+		return 1
+	}
+	if a.lo < b.lo {
+		return -1
+	}
+	if a.lo > b.lo {
+		return 1
+	}
+	return 0
+}
+
+func u128Max(a, b u128) u128 {
+	if u128Cmp(a, b) >= 0 {
+		return a
+	}
+	return b
+}
+
+func bounds6(p netip.Prefix) (u128, u128) {
+	p = p.Masked()
+	start := u128FromAddr6(p.Addr())
+	hostBits := 128 - p.Bits()
+	if hostBits <= 0 {
+		return start, start
+	}
+	if hostBits >= 128 {
+		return u128{}, u128{hi: ^uint64(0), lo: ^uint64(0)}
+	}
+	if hostBits <= 64 {
+		maskLo := (^uint64(0)) >> (64 - hostBits)
+		return start, u128{hi: start.hi, lo: start.lo | maskLo}
+	}
+	maskHi := (^uint64(0)) >> (128 - hostBits)
+	return start, u128{hi: start.hi | maskHi, lo: ^uint64(0)}
+}
+
 type Entry struct {
-	Prefix  netip.Prefix
-	Country string
-	State   string
-	City    string
-	Postal  string
-	start   uint32
-	end     uint32
+	Prefix   netip.Prefix
+	Country  string
+	State    string
+	City     string
+	Postal   string
+	Verified bool // true for RIR-validated or first-party operator geofeeds
+	start    uint32
+	end      uint32
+	start6   u128
+	end6     u128
 }
 
 type Index struct {
-	v4     []Entry
-	maxEnd []uint32 // prefix maximum of v4[0..i].end for O(log N) early exit
+	v4      []Entry
+	maxEnd  []uint32 // prefix maximum of v4[0..i].end for O(log N) early exit
+	v6      []Entry
+	maxEnd6 []u128 // prefix maximum of v6[0..i].end6 for O(log N) early exit
 }
 
 func LoadDir(dir string) (*Index, error) {
@@ -71,22 +130,59 @@ func (idx *Index) finalize() {
 		}
 		idx.maxEnd[i] = curMax
 	}
+	sort.Slice(idx.v6, func(i, j int) bool {
+		if c := u128Cmp(idx.v6[i].start6, idx.v6[j].start6); c != 0 {
+			return c < 0
+		}
+		return idx.v6[i].Prefix.Bits() > idx.v6[j].Prefix.Bits()
+	})
+	idx.maxEnd6 = make([]u128, len(idx.v6))
+	var curMax6 u128
+	for i := range idx.v6 {
+		curMax6 = u128Max(curMax6, idx.v6[i].end6)
+		idx.maxEnd6[i] = curMax6
+	}
 }
 
 func (idx *Index) Loaded() bool {
-	return idx != nil && len(idx.v4) > 0
+	return idx != nil && (len(idx.v4) > 0 || len(idx.v6) > 0)
 }
 
 // Lookup returns the most-specific geofeed Entry that fully covers `prefix`
 // (i.e. e.Prefix.Bits() <= prefix.Bits() and e.Prefix covers prefix's address
-// range). A more-specific geofeed (e.g. /24) will NOT be mistakenly applied
-// to a broader block (e.g. /16); call SplitPrefix first to carve out any
-// more-specific geofeed sub-prefixes.
+// range). Runs in O(log N) for both IPv4 and IPv6.
 func (idx *Index) Lookup(prefix netip.Prefix) *Entry {
-	if idx == nil || len(idx.v4) == 0 || !prefix.Addr().Is4() {
+	if idx == nil || !prefix.IsValid() {
 		return nil
 	}
 	prefix = prefix.Masked()
+	if !prefix.Addr().Is4() {
+		if len(idx.v6) == 0 {
+			return nil
+		}
+		pStart, pEnd := bounds6(prefix)
+		pBits := prefix.Bits()
+		i := sort.Search(len(idx.v6), func(i int) bool {
+			return u128Cmp(idx.v6[i].start6, pStart) > 0
+		})
+		var best *Entry
+		for j := i - 1; j >= 0; j-- {
+			if u128Cmp(idx.maxEnd6[j], pEnd) < 0 {
+				break
+			}
+			e := &idx.v6[j]
+			if e.Prefix.Bits() <= pBits && u128Cmp(pStart, e.start6) >= 0 && u128Cmp(pEnd, e.end6) <= 0 {
+				if best == nil || e.Prefix.Bits() > best.Prefix.Bits() ||
+					(e.Prefix.Bits() == best.Prefix.Bits() && e.Verified && !best.Verified) {
+					best = e
+				}
+			}
+		}
+		return best
+	}
+	if len(idx.v4) == 0 {
+		return nil
+	}
 	pStart, pEnd := bounds4(prefix)
 	pBits := prefix.Bits()
 	i := sort.Search(len(idx.v4), func(i int) bool {
@@ -99,7 +195,8 @@ func (idx *Index) Lookup(prefix netip.Prefix) *Entry {
 		}
 		e := &idx.v4[j]
 		if e.Prefix.Bits() <= pBits && pStart >= e.start && pEnd <= e.end {
-			if best == nil || e.Prefix.Bits() > best.Prefix.Bits() {
+			if best == nil || e.Prefix.Bits() > best.Prefix.Bits() ||
+				(e.Prefix.Bits() == best.Prefix.Bits() && e.Verified && !best.Verified) {
 				best = e
 			}
 		}
@@ -164,6 +261,16 @@ func uint32ToAddr4(v uint32) netip.Addr {
 	})
 }
 
+func isVerifiedFeedFile(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	// Public opt-in community feeds get Tier 2; RIR-validated & first-party
+	// operator feeds get Tier 1 (Verified=true).
+	if strings.Contains(base, "opengeofeed") || strings.Contains(base, "public") || strings.Contains(base, "community") {
+		return false
+	}
+	return true
+}
+
 func (idx *Index) loadFile(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -171,6 +278,7 @@ func (idx *Index) loadFile(path string) error {
 	}
 	defer f.Close()
 
+	verified := isVerifiedFeedFile(path)
 	r := csv.NewReader(f)
 	r.FieldsPerRecord = -1
 	r.TrimLeadingSpace = true
@@ -189,27 +297,42 @@ func (idx *Index) loadFile(path string) error {
 			continue
 		}
 		pfx, err := netip.ParsePrefix(strings.TrimSpace(rec[0]))
-		if err != nil || !pfx.Addr().Is4() {
+		if err != nil {
 			continue
 		}
 		pfx = pfx.Masked()
-		if pfx.Bits() > maxIPv4Bits() {
-			continue
-		}
 		postal := ""
 		if len(rec) >= 5 {
 			postal = strings.TrimSpace(rec[4])
 		}
-		start, end := bounds4(pfx)
-		idx.v4 = append(idx.v4, Entry{
-			Prefix:  pfx,
-			Country: strings.ToUpper(strings.TrimSpace(rec[1])),
-			State:   strings.TrimSpace(rec[2]),
-			City:    strings.TrimSpace(rec[3]),
-			Postal:  postal,
-			start:   start,
-			end:     end,
-		})
+		if pfx.Addr().Is4() {
+			if pfx.Bits() > maxIPv4Bits() {
+				continue
+			}
+			start, end := bounds4(pfx)
+			idx.v4 = append(idx.v4, Entry{
+				Prefix:   pfx,
+				Country:  strings.ToUpper(strings.TrimSpace(rec[1])),
+				State:    strings.TrimSpace(rec[2]),
+				City:     strings.TrimSpace(rec[3]),
+				Postal:   postal,
+				Verified: verified,
+				start:    start,
+				end:      end,
+			})
+		} else if pfx.Bits() <= 64 {
+			s6, e6 := bounds6(pfx)
+			idx.v6 = append(idx.v6, Entry{
+				Prefix:   pfx,
+				Country:  strings.ToUpper(strings.TrimSpace(rec[1])),
+				State:    strings.TrimSpace(rec[2]),
+				City:     strings.TrimSpace(rec[3]),
+				Postal:   postal,
+				Verified: verified,
+				start6:   s6,
+				end6:     e6,
+			})
+		}
 	}
 }
 

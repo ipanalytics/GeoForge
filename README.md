@@ -119,16 +119,19 @@ Downloaded source datasets and generated outputs are intentionally gitignored.
 
 ## Data Sources
 
-| Source                | Role                           |
-| --------------------- | ------------------------------ |
-| DB-IP Lite            | Required prefix seed           |
-| MaxMind GeoLite2 City | Consensus baseline             |
-| IP2Location LITE DB5  | Independent geo signal         |
-| Sypex Geo City        | CIS-focused enrichment         |
-| RFC 8805 geofeeds     | Operator-published corrections |
-| RIR delegated stats   | Registry country attribution   |
-| GeoNames postal dump  | Postal enrichment              |
-| GeoNames cities1000   | City geoname resolution        |
+| Source                     | Role                                                 |
+| -------------------------- | ---------------------------------------------------- |
+| DB-IP City & ASN Lite      | Required prefix seed (IPv4 + IPv6) and ASN fallback  |
+| MaxMind GeoLite2 City/ASN  | Consensus baseline and ASN lookup                    |
+| IP2Location LITE DB11/DB5  | Independent geo signal (+ postal codes in DB11)      |
+| Sypex Geo City             | CIS-focused enrichment                               |
+| RFC 8805 geofeeds          | Starlink, Apple Private Relay, OpenGeoFeed, GeolocateMuch |
+| Cloud IP ranges            | AWS, Google Cloud, Cloudflare (region + datacenter)  |
+| PeeringDB                  | Network type (`isp`, `hosting`, `business`, `education`) |
+| Privacy & Threat lists     | Tor Exit, X4BNet VPN/DC, Spamhaus DROP, BlackRoute   |
+| RIR delegated stats        | Registry country attribution (IPv4 + IPv6)           |
+| GeoNames postal & cities   | Postal enrichment, `city_geoname_id`, country validation |
+| RIPE Atlas probes          | Ground-truth GPS accuracy benchmark in `qualitycheck` |
 
 GeoForge separates source collection from output generation, allowing partial builds when some datasets are unavailable.
 
@@ -196,6 +199,7 @@ Each MMDB entry contains top-level metadata plus a nested `location` object.
 | `source_updated_at` | UTC build timestamp               |
 | `country_metadata`  | Country/currency/calling metadata |
 | `location`          | Final geolocation object          |
+| `network`           | ASN, network type, cloud, and risk flags |
 
 ### Location Fields
 
@@ -207,11 +211,29 @@ Each MMDB entry contains top-level metadata plus a nested `location` object.
 | `subdivision_name`      | Normalized admin region        |
 | `city_geoname_id`       | GeoNames city identifier       |
 | `city_name`             | Normalized city                |
+| `city_names`            | Multilingual city map (`en`, `ru`) |
 | `postal_code`           | Consensus postal code          |
 | `latitude`              | Rounded latitude               |
 | `longitude`             | Rounded longitude              |
 | `time_zone`             | Derived timezone               |
 | `accuracy_radius_km`    | Conservative accuracy estimate |
+
+### Network Fields
+
+| Field              | Description                                                    |
+| ------------------ | -------------------------------------------------------------- |
+| `asn`              | Autonomous System Number (GeoLite2-ASN / DB-IP ASN)            |
+| `as_org`           | Autonomous System organization name                            |
+| `network_type`     | Network classification (`isp`, `hosting`, `business`, `education`, `content`, `backbone`) |
+| `cloud_provider`   | Cloud provider (`aws`, `gcp`, `cloudflare`)                    |
+| `is_datacenter`    | Datacenter / cloud hosting range                               |
+| `is_mobile`        | Mobile carrier / cellular network (accuracy radius ≥ 150 km)   |
+| `is_vpn`           | Known VPN range                                                |
+| `is_tor`           | Tor exit node                                                  |
+| `is_private_relay` | Apple iCloud Private Relay egress range                        |
+| `is_anycast`       | Globally announced anycast prefix                              |
+| `is_bogon`         | Private / special-purpose range (RFC 6890, CGNAT, etc.)        |
+| `is_threat`        | Threat / DROP list match (Spamhaus DROP / BlackRoute)          |
 
 ---
 
@@ -270,6 +292,8 @@ Validation includes:
 * added/removed prefixes
 * country/city regressions
 * mojibake detection
+* country-city and coordinate-bbox consistency checks
+* RIPE Atlas ground-truth GPS benchmark (country accuracy, median/p90 km error, within 50/100 km)
 * MMDB smoke lookups
 
 Enable strict mode:

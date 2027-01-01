@@ -38,15 +38,26 @@ print_divider() { echo -e "${GRAY}  --------------------------------------------
 
 acquire_lock() {
     mkdir -p release
-    LOCK_FILE="release/builder.lock"
-    exec 9>"$LOCK_FILE"
-    if ! flock -n 9; then
-        print_error "Another builder is already running."
-        print_info "Lock: ${LOCK_FILE}"
-        print_info "Wait for the current build to finish, or stop the stale process before retrying."
-        exit 1
+    LOCK_DIR="release/builder.lock.d"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        if [ -f "$LOCK_DIR/pid" ]; then
+            local old_pid
+            old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+            if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+                rm -rf "$LOCK_DIR"
+                mkdir "$LOCK_DIR" 2>/dev/null || true
+            fi
+        fi
+        if [ ! -d "$LOCK_DIR" ] || [ -f "$LOCK_DIR/pid" ]; then
+            print_error "Another builder is already running."
+            print_info "Lock: ${LOCK_DIR}"
+            print_info "Wait for the current build to finish, or remove the stale lock dir before retrying."
+            exit 1
+        fi
     fi
-    print_ok "Build lock acquired: ${LOCK_FILE}"
+    echo "$$" > "$LOCK_DIR/pid"
+    trap 'rm -rf "$LOCK_DIR"' EXIT
+    print_ok "Build lock acquired: ${LOCK_DIR}"
 }
 
 check_go() {
@@ -185,31 +196,35 @@ snapshot_previous_release() {
 }
 
 run_builder() {
-    print_section "Database Generation"
+    print_section "Database Generation (staging -> release/geo.next.*)"
     echo ""
     echo -e "${BOLD}${CYAN}  ------------------------------------------------------------${RESET}"
-    ./builder
+    ./builder -out-prefix geo.next
     echo -e "${BOLD}${CYAN}  ------------------------------------------------------------${RESET}"
     echo ""
 }
 
 run_quality_check() {
-    print_section "Quality Check"
+    print_section "Quality Check (pre-promotion gate)"
     local strict_flag=""
     if [ "${QUALITY_STRICT:-0}" = "1" ]; then
         strict_flag="-strict"
     fi
-    echo -ne "  ${GRAY}Checking release quality...${RESET}"
-    if go run ./cmd/qualitycheck ${strict_flag} > /tmp/geo-quality.log 2>&1; then
+    echo -ne "  ${GRAY}Checking staged release quality...${RESET}"
+    if go run ./cmd/qualitycheck -current release/geo.next.csv -mmdb release/geo.next.mmdb ${strict_flag} > /tmp/geo-quality.log 2>&1; then
         echo -e "\r  ${GREEN}+${RESET} Quality report written: release/geo-quality-report.txt                  "
     else
-        echo -e "\r  ${RED}x Quality check failed${RESET}                                      "
+        echo -e "\r  ${RED}x Quality check failed — keeping previous release untouched${RESET}              "
         cat /tmp/geo-quality.log
+        rm -f release/geo.next.mmdb release/geo.next.csv
         exit 1
     fi
     if grep -q "previous release CSV not found" /tmp/geo-quality.log; then
         print_info "First quality baseline; next build will compare against this release"
     fi
+    mv -f release/geo.next.mmdb release/geo.mmdb
+    mv -f release/geo.next.csv release/geo.csv
+    print_ok "Staged release promoted atomically to release/geo.mmdb & release/geo.csv"
     print_divider
 }
 

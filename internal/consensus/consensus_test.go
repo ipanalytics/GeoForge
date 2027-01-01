@@ -278,3 +278,23 @@ func TestGeofeedWithISOStateClustersWithMaxMind(t *testing.T) {
 		t.Fatalf("expected high confidence from 2-source agreement, got %d", got.Confidence)
 	}
 }
+
+func TestTwoStageCountryMajorityBeatsPublicGeofeedOutlier(t *testing.T) {
+	SetGeoValidator(nil)
+	// Three sources agree on country DE (with different German cities), while
+	// one public opt-in geofeed claims US. Stage 1 country vote must pick DE.
+	cands := []Candidate{
+		{Source: "maxmind", Country: "DE", City: "Frankfurt", Latitude: 50.11, Longitude: 8.68, HasCoords: true},
+		{Source: "ip2loc", Country: "DE", City: "Munich", Latitude: 48.13, Longitude: 11.58, HasCoords: true},
+		{Source: "dbip", Country: "DE", City: "Berlin", Latitude: 52.52, Longitude: 13.40, HasCoords: true},
+		{Source: "geofeed-public", Country: "US", City: "Ashburn"},
+	}
+
+	got := MergeCandidates(cands, "DE")
+	if got.Country != "DE" {
+		t.Fatalf("expected Stage 1 country majority DE, got %+v", got)
+	}
+	if got.City == "Ashburn" {
+		t.Fatalf("US city Ashburn leaked into DE record: %+v", got)
+	}
+}

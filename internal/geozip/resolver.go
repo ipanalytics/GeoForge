@@ -1156,3 +1156,69 @@ func LoadGazetteerFile(path string) error {
 func LoadZipFile(path string) error {
 	return indexFile(path, false)
 }
+
+var admin1Index struct {
+	sync.RWMutex
+	names  map[string]string // "CC.CODE" -> ASCII name
+	loaded bool
+}
+
+// LoadAdmin1Codes loads GeoNames admin1CodesASCII.txt (format: "CC.CODE\tname\tasciiname\tgeonameid").
+func LoadAdmin1Codes(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	m := make(map[string]string, 4096)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		parts := strings.Split(sc.Text(), "\t")
+		if len(parts) < 3 {
+			continue
+		}
+		key := strings.ToUpper(strings.TrimSpace(parts[0]))
+		name := strings.TrimSpace(parts[2])
+		if name == "" {
+			name = strings.TrimSpace(parts[1])
+		}
+		if key != "" && name != "" {
+			m[key] = name
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	admin1Index.Lock()
+	admin1Index.names = m
+	admin1Index.loaded = len(m) > 0
+	admin1Index.Unlock()
+	return nil
+}
+
+// LookupAdmin1Name resolves an ISO/GeoNames admin1 code (e.g. "DE-HE" or "US.CA")
+// to its canonical ASCII subdivision name (e.g. "Hesse", "California").
+func LookupAdmin1Name(country, code string) string {
+	admin1Index.RLock()
+	defer admin1Index.RUnlock()
+	if !admin1Index.loaded {
+		return ""
+	}
+	t := strings.ToUpper(strings.TrimSpace(code))
+	if t == "" {
+		return ""
+	}
+	// Convert ISO 3166-2 "DE-HE" -> "DE.HE"
+	if len(t) >= 4 && t[2] == '-' {
+		if name, ok := admin1Index.names[t[:2]+"."+t[3:]]; ok {
+			return name
+		}
+	}
+	cc := strings.ToUpper(strings.TrimSpace(country))
+	if cc != "" {
+		if name, ok := admin1Index.names[cc+"."+t]; ok {
+			return name
+		}
+	}
+	return ""
+}
