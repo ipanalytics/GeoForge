@@ -178,6 +178,7 @@ func (t *asnCountryTracker) DominantCountry(asn uint32, netInfo enrich.NetworkIn
 
 func main() {
 	outPrefix := flag.String("out-prefix", OutputFile, "output filename prefix inside release/ (e.g. geo or geo.next)")
+	ipv4Only := flag.Bool("ipv4-only", false, "skip all IPv6 seed blocks (builds smaller IPv4-only MMDB/CSV)")
 	flag.Parse()
 
 	startTimer := time.Now()
@@ -360,6 +361,8 @@ func main() {
 		recordsSaved++
 	})
 
+	mmdbIPv4RootV6 := netip.MustParsePrefix("::/96")
+
 	for {
 		record, err := reader.Read()
 		if err != nil {
@@ -372,6 +375,9 @@ func main() {
 		startIP, err1 := netip.ParseAddr(record[0])
 		endIP, err2 := netip.ParseAddr(record[1])
 		if err1 != nil || err2 != nil {
+			continue
+		}
+		if *ipv4Only && startIP.Is6() {
 			continue
 		}
 
@@ -410,6 +416,11 @@ func main() {
 					}
 				}
 			} else {
+				// In MMDB, IPv4 lives under ::/96 in the IPv6 tree. Inserting a
+				// broad IPv6 bogon prefix such as ::/3 overwrites all IPv4 data nodes.
+				if prefix.Overlaps(mmdbIPv4RootV6) {
+					continue
+				}
 				processBlock(prefix, country, dbipCand, mmDB, ip2locDB, ip2locV6DB, ipinfoDB, sx, useSypex, rirIdx, geofeedIdx, enrichEng, asnTracker, coalescer)
 			}
 		}
@@ -668,7 +679,7 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 					c.State = name
 				}
 			}
-			if c.City != "" || c.CityRu != "" || c.HasCoords {
+			if c.Country != "" && (c.City != "" || c.CityRu != "" || c.HasCoords) {
 				candidates = append(candidates, c)
 			}
 		}
@@ -706,8 +717,16 @@ func processBlock(prefix netip.Prefix, country string, dbipCand consensus.Candid
 		}
 		stats.cityCountryFixed++
 	} else if merged.HasCoords() && !consensus.InCountryBBox(finalCountry, merged.Latitude, merged.Longitude) {
+		merged.City = ""
+		merged.CityRu = ""
+		merged.State = ""
+		merged.Postal = ""
 		merged.Latitude = 0
 		merged.Longitude = 0
+		if merged.Confidence > 40 {
+			merged.Confidence = 40
+		}
+		stats.cityCountryFixed++
 	}
 
 	// === Coordinate normalization against the public GeoNames reference ===
@@ -974,16 +993,9 @@ func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, 
 			"matched_prefix":    mmdbtype.String(prefix.String()),
 			"confidence":        mmdbtype.Uint16(uint16(m.Confidence)),
 			"source_updated_at": mmdbtype.String(sourceUpdatedAt),
-			"country_metadata": mmdbtype.Map{
-				mmdbtype.String(iso): mmdbtype.Map{
-					"country_name":  mmdbtype.String(countryName),
-					"calling_code":  mmdbtype.String(refdata.CallingCodeMap[iso]),
-					"currency_code": mmdbtype.String(refdata.CurrencyMap[iso]),
-					"is_eu_member":  mmdbtype.Bool(refdata.EUMemberMap[iso]),
-				},
-			},
-			"location": location,
-			"network":  network,
+			"country_metadata":  cachedCountryMeta(iso, countryName),
+			"location":          location,
+			"network":           network,
 		}
 		if err := tree.Insert(ipNet, rec); err != nil {
 			log.Printf("mmdb insert %s: %v", prefix, err)
@@ -1007,6 +1019,24 @@ func saveRecord(tree *mmdbwriter.Tree, csvOut *csv.Writer, prefix netip.Prefix, 
 			strconv.FormatBool(netInfo.IsThreat),
 		})
 	}
+}
+
+var countryMetaCache = make(map[string]mmdbtype.Map, 256)
+
+func cachedCountryMeta(iso, countryName string) mmdbtype.Map {
+	if m, ok := countryMetaCache[iso]; ok {
+		return m
+	}
+	m := mmdbtype.Map{
+		mmdbtype.String(iso): mmdbtype.Map{
+			"country_name":  mmdbtype.String(countryName),
+			"calling_code":  mmdbtype.String(refdata.CallingCodeMap[iso]),
+			"currency_code": mmdbtype.String(refdata.CurrencyMap[iso]),
+			"is_eu_member":  mmdbtype.Bool(refdata.EUMemberMap[iso]),
+		},
+	}
+	countryMetaCache[iso] = m
+	return m
 }
 
 func prefixToIPNet(prefix netip.Prefix) *net.IPNet {

@@ -9,12 +9,14 @@ import (
 	"log"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 
 	"geoip-builder/internal/consensus"
+	"geoip-builder/internal/enrich"
 	"geoip-builder/internal/geozip"
 	"geoip-builder/internal/output"
 
@@ -256,7 +258,7 @@ func scanCSV(path string, checkConsistency bool) (stats, []string, error) {
 				}
 			}
 			if len(samples) < 25 && r.StartIP != "" {
-				if ip := net.ParseIP(r.StartIP); ip != nil && ip.To4() != nil {
+				if addr, err := netip.ParseAddr(r.StartIP); err == nil && addr.Is4() && !enrich.IsBogon(addr) {
 					samples = append(samples, r.StartIP)
 				}
 			}

@@ -138,10 +138,13 @@ func MergeCandidates(candidates []Candidate, country string) MergedRecord {
 		return MergedRecord{Country: winningCountry}
 	}
 
-	// Stage 2: Filter valid city/geo candidates to winningCountry (when any exist).
+	// Stage 2: Filter valid city/geo candidates STRICTLY to winningCountry.
+	// Candidates with empty Country must NEVER slip into another country's
+	// stage-2 pool (prevents country-less Sypex "Moscow"/"Aqtöbe" from
+	// attaching to US/NL/CZ).
 	stage2 := make([]Candidate, 0, len(valid))
 	for _, c := range valid {
-		if winningCountry == "" || c.Country == "" || strings.EqualFold(c.Country, winningCountry) {
+		if winningCountry == "" || (c.Country != "" && strings.EqualFold(c.Country, winningCountry)) {
 			stage2 = append(stage2, c)
 		}
 	}
@@ -530,7 +533,7 @@ func computeMatchScore(a, b Candidate) MatchScore {
 // enrichWith merges secondary candidate `c` into `result` according to the
 // agreement level. Stricter agreement permits more fields to be contributed.
 func enrichWith(result MergedRecord, c Candidate, s MatchScore) MergedRecord {
-	if result.Country != "" && c.Country != "" && !strings.EqualFold(result.Country, c.Country) {
+	if result.Country != "" && (c.Country == "" || !strings.EqualFold(result.Country, c.Country)) {
 		return result
 	}
 
@@ -593,7 +596,7 @@ func lowConfidenceFill(result MergedRecord, c Candidate) MergedRecord {
 	if c.Trust < 50 {
 		return result
 	}
-	if result.Country != "" && c.Country != "" && !strings.EqualFold(result.Country, c.Country) {
+	if result.Country != "" && (c.Country == "" || !strings.EqualFold(result.Country, c.Country)) {
 		return result
 	}
 	// Never mix fields from a candidate that explicitly claims a different city.

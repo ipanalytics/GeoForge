@@ -298,3 +298,20 @@ func TestTwoStageCountryMajorityBeatsPublicGeofeedOutlier(t *testing.T) {
 		t.Fatalf("US city Ashburn leaked into DE record: %+v", got)
 	}
 }
+
+func TestCountrylessSypexNeverLeaksMoscowIntoUSOrNL(t *testing.T) {
+	SetGeoValidator(nil)
+	// MaxMind + IP2Loc say US (no city), Sypex returns Moscow with empty Country.
+	// Must NOT produce Country="US", City="Moscow".
+	cands := []Candidate{
+		{Source: "dbip", Country: "RU", City: "Moscow", Latitude: 55.7558, Longitude: 37.6173, HasCoords: true},
+		{Source: "sypex", Country: "", City: "Moscow", Latitude: 55.7558, Longitude: 37.6173, HasCoords: true},
+		{Source: "maxmind", Country: "US", Latitude: 37.751, Longitude: -97.822, HasCoords: true},
+		{Source: "ip2loc", Country: "US", Latitude: 37.751, Longitude: -97.822, HasCoords: true},
+	}
+
+	got := MergeCandidates(cands, "RU")
+	if got.Country == "US" && got.City == "Moscow" {
+		t.Fatalf("country-less sypex leaked Moscow into US: %+v", got)
+	}
+}
